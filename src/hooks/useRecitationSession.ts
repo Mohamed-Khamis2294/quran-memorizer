@@ -1,0 +1,334 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  LiveAligner,
+  compareRecitation,
+  type RecitationResult,
+  type WordResult,
+} from "../utils/recitation";
+import {
+  RecitationRecorder,
+  isSecureContextOk,
+  isSpeechSupported,
+  micErrorMessage,
+  type RecorderDoneMeta,
+} from "../utils/speech";
+import { loadLiveReveal, saveLiveReveal } from "../utils/storage";
+
+/**
+ * جلسة تسميع لآية واحدة: تسمع، تكشف الكلمات تدريجيًا، وتُخرج النتيجة النهائية.
+ * تعيش الحالة هنا حتى تستخدمها صفحة المصحف (لكشف الكلمات) وشريط التحكم
+ * (للأزرار والملخص) معًا بلا تكرار.
+ *
+ * الجلسة لا تنتقل بين الآيات: كل آية تُسمّع وحدها، والانتقال للآية التالية
+ * فعل من القارئ (يضغط الآية أو زر «الآية التالية»). وإن توقّف المتعرّف من
+ * نفسه في منتصف الآية (صمت طويل) نحفظ ما سُمع ونعرض «متابعة التسميع».
+ *
+ * لا تلمس هذه الوحدة أي API للمتصفح مباشرة: التسجيل والحفظ خلف utils/speech
+ * و utils/storage، والاستبدال بمحرّك نطق أصلي لا يحتاج تعديل أي مكوّن.
+ */
+
+export type RecitationPhase = "idle" | "starting" | "listening" | "finishing" | "result";
+
+export interface RecitationSession {
+  /** حالة كل كلمة كما وصلت المحاذاة الآن (أو كما انتهت في النتيجة). */
+  words: WordResult[];
+  /** عدد الكلمات المكشوفة من بداية الآية. */
+  revealed: number;
+  total: number;
+  complete: boolean;
+  phase: RecitationPhase;
+  /** جلسة تسميع قائمة الآن (استماع أو نتيجة): الآية الحالية يتحكّم فيها التسميع وحده. */
+  active: boolean;
+  listening: boolean;
+  liveEnabled: boolean;
+  toggleLive: () => void;
+  /** النص المتراكم أثناء الاستماع. */
+  live: string;
+  transcript: string;
+  result: RecitationResult | null;
+  /** مفتاح الآية التي تنتمي إليها النتيجة الحالية. */
+  resultKey: string | null;
+  /** آخر نتيجة انتهت، تبقى بعد الانتقال للآية التالية حتى يُسجَّل الخطأ. */
+  lastResult: RecitationResult | null;
+  lastResultKey: string | null;
+  error: string | null;
+  notice: string | null;
+  supported: boolean;
+  secure: boolean;
+  canRecognize: boolean;
+  start: () => void;
+  stop: () => void;
+  resume: () => void;
+  reset: () => void;
+  revealNext: () => void;
+  revealAll: () => void;
+  /** زر «أظهر الكلمة»: يقلب بين كشف الكلمة التالية وإخفائها. */
+  peekOn: boolean;
+  togglePeek: () => void;
+  /** زر «الآية كاملة»: يقلب بين إظهار كل كلمات الآية وإخفائها. */
+  fullOn: boolean;
+  toggleFull: () => void;
+  /** كم مرة استعان القارئ بالنظر في هذه الآية. */
+  peeks: number;
+  canPeek: boolean;
+}
+
+export function useRecitationSession(text: string, ayahKey: string): RecitationSession {
+  // المحاذي يُبنى مرة واحدة لكل آية، والمفتاح يضمن إعادة البناء حتى لو تكرّر نص آية.
+  const aligner = useMemo(() => new LiveAligner(text), [text, ayahKey]);
+  const total = aligner.size;
+
+  const [words, setWords] = useState<WordResult[]>([]);
+  const [liveRevealed, setLiveRevealed] = useState(0);
+  const [manualRevealed, setManualRevealed] = useState(0);
+  const [phase, setPhase] = useState<RecitationPhase>("idle");
+  const [result, setResult] = useState<RecitationResult | null>(null);
+  const [resultKey, setResultKey] = useState<string | null>(null);
+  const [lastResult, setLastResult] = useState<RecitationResult | null>(null);
+  const [lastResultKey, setLastResultKey] = useState<string | null>(null);
+  const [transcript, setTranscript] = useState("");
+  const [live, setLive] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [liveEnabled, setLiveEnabled] = useState(loadLiveReveal);
+  const [peeks, setPeeks] = useState(0);
+  const [peekOn, setPeekOn] = useState(false);
+  const [fullOn, setFullOn] = useState(false);
+
+  const recorderRef = useRef<RecitationRecorder | null>(null);
+  const supported = isSpeechSupported();
+  const secure = isSecureContextOk();
+
+  /* مراجع تُقرأ من داخل أحداث المتعرّف، فتبقى محدّثة بعد أي إعادة رسم. */
+  const alignerRef = useRef(aligner);
+  alignerRef.current = aligner;
+  const textRef = useRef(text);
+  textRef.current = text;
+  const ayahKeyRef = useRef(ayahKey);
+  ayahKeyRef.current = ayahKey;
+
+  const onPartialRef = useRef<(heard: string) => void>(() => {});
+  const onDoneRef = useRef<(heard: string, meta: RecorderDoneMeta) => void>(() => {});
+  const onErrorRef = useRef<(code: string) => void>(() => {});
+  const beginRef = useRef<(seed: string) => void>(() => {});
+
+  /** تصفير عرض الآية الحالية: كشف مخفي بالكامل (أو من بداية مُمرَّرة). */
+  const resetAyahState = useCallback((seed = "") => {
+    alignerRef.current.reset();
+    const initial = alignerRef.current.update(seed);
+    setWords(initial.words);
+    setLiveRevealed(initial.revealed);
+    setManualRevealed(0);
+    setResult(null);
+    setResultKey(null);
+    setTranscript(seed);
+    setLive("");
+    setError(null);
+    setNotice(null);
+    setPeeks(0);
+    setPeekOn(false);
+    setFullOn(false);
+  }, []);
+
+  const begin = useCallback((seed: string) => {
+    recorderRef.current?.dispose();
+    setError(null);
+    setNotice(null);
+
+    const recorder = new RecitationRecorder();
+    recorderRef.current = recorder;
+    setPhase("starting");
+
+    recorder.start(
+      {
+        onStart: () => setPhase("listening"),
+        onPartial: (heard) => onPartialRef.current(heard),
+        onDone: (heard, meta) => onDoneRef.current(heard, meta),
+        onError: (code) => onErrorRef.current(code),
+      },
+      seed,
+    );
+  }, []);
+  beginRef.current = begin;
+
+  const handleDone = useCallback((heard: string, meta: RecorderDoneMeta) => {
+    recorderRef.current = null;
+    setLive("");
+
+    if (meta.cancelled) {
+      setPhase("idle");
+      return;
+    }
+
+    if (!heard) {
+      setPhase("idle");
+      setError(
+        meta.silent
+          ? "لم يُسجَّل أي صوت. اقترب من الميكروفون وتكلّم بوضوح ثم أعد المحاولة."
+          : "لم نستخرج أي كلمات عربية من التسجيل. تأكد من الميكروفون ومن وضوح النطق ثم أعد المحاولة.",
+      );
+      return;
+    }
+
+    const next = compareRecitation(textRef.current, heard);
+    if (!next.total) {
+      setPhase("idle");
+      setError("تعذّر تحضير كلمات الآية للمقارنة. أعد تحميل الصفحة وحاول مرة أخرى.");
+      return;
+    }
+
+    // توقّف المتعرّف من نفسه (صمت) قبل نهاية الآية: لا نُنهي الجلسة ولا نُعلن
+    // نتيجة ناقصة، بل نحفظ ما سُمع ونعرض «متابعة التسميع» ليكمل من حيث وقف.
+    if (meta.auto && next.counts.missing > 0) {
+      setPhase("idle");
+      setTranscript(heard);
+      setNotice("توقّف الاستماع تلقائيًا قبل نهاية الآية. اضغط «متابعة التسميع» لتكمل من حيث وقفت.");
+      return;
+    }
+
+    setTranscript(heard);
+    setResult(next);
+    setResultKey(ayahKeyRef.current);
+    setLastResult(next);
+    setLastResultKey(ayahKeyRef.current);
+    setNotice(null);
+    setError(null);
+    setPhase("result");
+  }, []);
+  onDoneRef.current = handleDone;
+
+  const start = useCallback(() => {
+    setLastResult(null);
+    setLastResultKey(null);
+    resetAyahState("");
+    begin("");
+  }, [begin, resetAyahState]);
+
+  const stop = useCallback(() => {
+    const recorder = recorderRef.current;
+    if (!recorder) {
+      setPhase("idle");
+      return;
+    }
+    setPhase("finishing");
+    recorder.stop();
+  }, []);
+
+  const resume = useCallback(() => {
+    begin(transcript);
+  }, [begin, transcript]);
+
+  const reset = useCallback(() => {
+    recorderRef.current?.dispose();
+    recorderRef.current = null;
+    setLastResult(null);
+    setLastResultKey(null);
+    resetAyahState("");
+    setPhase("idle");
+  }, [resetAyahState]);
+
+  // حدث صوتي جديد من المتعرّف: نكشف الكلمات في مواضعها، والآية لا تنتقل وحدها.
+  onPartialRef.current = (heard: string) => {
+    setLive(heard);
+    const update = alignerRef.current.update(heard);
+    setWords(update.words);
+    setLiveRevealed(update.revealed);
+  };
+
+  onErrorRef.current = (code: string) => {
+    recorderRef.current = null;
+    setPhase("idle");
+    setError(micErrorMessage(code));
+  };
+
+  // آية أخرى (أو لا آية مختارة): تُصفَّر الجلسة من جديد بكشف مخفي بالكامل،
+  // ويتوقف أي استماع قائم كان على الآية السابقة.
+  useEffect(() => {
+    resetAyahState("");
+    recorderRef.current?.dispose();
+    recorderRef.current = null;
+    setPhase("idle");
+  }, [aligner, resetAyahState]);
+
+  useEffect(() => () => recorderRef.current?.dispose(), []);
+
+  const revealNext = useCallback(() => {
+    setManualRevealed(Math.min(total, Math.max(liveRevealed, manualRevealed) + 1));
+    setPeeks((count) => count + 1);
+  }, [liveRevealed, manualRevealed, total]);
+
+  const revealAll = useCallback(() => {
+    setManualRevealed(total);
+    setPeeks((count) => count + 1);
+  }, [total]);
+
+  const togglePeek = useCallback(() => {
+    if (peekOn) {
+      setPeekOn(false);
+      setManualRevealed(liveRevealed);
+      return;
+    }
+    setPeekOn(true);
+    setFullOn(false);
+    setManualRevealed(Math.min(total, Math.max(liveRevealed, manualRevealed) + 1));
+    setPeeks((count) => count + 1);
+  }, [liveRevealed, manualRevealed, peekOn, total]);
+
+  const toggleFull = useCallback(() => {
+    if (fullOn) {
+      setFullOn(false);
+      setManualRevealed(liveRevealed);
+      return;
+    }
+    setFullOn(true);
+    setPeekOn(false);
+    setManualRevealed(total);
+    setPeeks((count) => count + 1);
+  }, [fullOn, liveRevealed, total]);
+
+  const toggleLive = useCallback(() => {
+    setLiveEnabled((previous) => {
+      const next = !previous;
+      saveLiveReveal(next);
+      return next;
+    });
+  }, []);
+
+  const revealed = result ? total : Math.min(total, Math.max(liveRevealed, manualRevealed));
+  const listening = phase === "listening" || phase === "starting" || phase === "finishing";
+
+  return {
+    words: result ? result.words : words,
+    revealed,
+    total,
+    complete: total > 0 && revealed >= total,
+    phase,
+    active: phase !== "idle",
+    listening,
+    liveEnabled,
+    toggleLive,
+    live,
+    transcript,
+    result,
+    resultKey,
+    lastResult,
+    lastResultKey,
+    error,
+    notice,
+    supported,
+    secure,
+    canRecognize: supported && secure,
+    start,
+    stop,
+    resume,
+    reset,
+    revealNext,
+    revealAll,
+    peekOn,
+    togglePeek,
+    fullOn,
+    toggleFull,
+    peeks,
+    canPeek: liveEnabled && revealed < total,
+  };
+}

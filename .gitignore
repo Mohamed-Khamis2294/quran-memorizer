@@ -1,0 +1,36 @@
+# سجلات
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# حزم ونتائج البناء (لا يحتاجها المستودع)
+node_modules
+dist
+dist-ssr
+*.local
+*.tsbuildinfo
+
+# متغيرات البيئة — لا تُرفع
+.env
+.env.*
+!.env.example
+
+# Vercel
+.vercel
+
+# محرّرات ونظام التشغيل
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+Thumbs.db
+desktop.ini
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

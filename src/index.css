@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * لوحة ألوان اللوحات المنسدلة (قائمة الانتقال، التفسير، التعليمات) في مكان
+ * واحد، حتى تبقى متسقة مع الصفحة في الوضعين: خلفية اللوحة، الحقول والأزرار
+ * جوّاها، الحدود، والتظليل عند المرور.
+ * color-scheme يجعل القوائم الأصلية للمتصفح (اختيار القارئ، أشرطة التمرير)
+ * تتبع الوضع الحالي بدل ما تطلع بيضاء فوق واجهة ليلية.
+ */
+:root {
+  color-scheme: light;
+  --panel: #fbf8f1;
+  --panel-inset: #ffffff;
+  --panel-line: #e6e0d4;
+  --panel-hover: #f2ece0;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+html.dark {
+  @apply bg-[#0f1113];
+  color-scheme: dark;
+  --panel: #141a18;
+  --panel-inset: #1b2320;
+  --panel-line: #2a3531;
+  --panel-hover: #202a26;
+}
+
+body {
+  -webkit-tap-highlight-color: transparent;
+  text-rendering: optimizeLegibility;
+}
+
+.font-quran {
+  font-family: "Amiri Quran", "Noto Naskh Arabic", "Scheherazade New", "Traditional Arabic", Tahoma, serif;
+}
+
+/* سطر مصحف: نُبقي الفراغ بين الكلمات ضيقًا حتى لا يتمدد السطر عند التبرير */
+.mushaf-line {
+  word-spacing: 0.02em;
+  hyphens: none;
+}
+
+@keyframes fade-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in-up {
+  animation: fade-in-up 0.3s ease-out both;
+}

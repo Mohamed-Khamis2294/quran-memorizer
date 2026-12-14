@@ -1,0 +1,278 @@
+/**
+ * غلاف صغير حول Web Speech API (SpeechRecognition) بلغة عربية ar-SA.
+ *
+ * يعطي المستمع ثلاث إشارات: بدء الاستماع، النص المتراكم حتى الآن (نهائي + مؤقت)،
+ * والانتهاء مع بيان سبب الانتهاء حتى تعرف الواجهة هل أوقفها المستخدم أم توقّف
+ * المتعرّف من نفسه.
+ */
+
+interface SpeechAlternative {
+  transcript: string;
+}
+
+interface SpeechResult {
+  readonly isFinal: boolean;
+  readonly length: number;
+  [index: number]: SpeechAlternative;
+}
+
+interface SpeechResultList {
+  readonly length: number;
+  [index: number]: SpeechResult;
+}
+
+interface SpeechResultEvent extends Event {
+  readonly resultIndex: number;
+  readonly results: SpeechResultList;
+}
+
+interface SpeechErrorEvent extends Event {
+  readonly error: string;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  start(): void;
+  stop(): void;
+  abort(): void;
+  onstart: (() => void) | null;
+  onresult: ((event: SpeechResultEvent) => void) | null;
+  onerror: ((event: SpeechErrorEvent) => void) | null;
+  onend: (() => void) | null;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getCtor(): SpeechRecognitionCtor | undefined {
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition;
+}
+
+export function isSpeechSupported(): boolean {
+  return typeof window !== "undefined" && Boolean(getCtor());
+}
+
+export function isSecureContextOk(): boolean {
+  return typeof window !== "undefined" && window.isSecureContext;
+}
+
+/** لماذا انتهى التسجيل: بأمر المستخدم، أو من نفسه، أو أُلغي قبل أن يبدأ. */
+export interface RecorderDoneMeta {
+  /** انتهى بلا صوت مسموع. */
+  silent: boolean;
+  /** توقّف المتعرّف من نفسه (صمت طويل، انتهاء الجلسة) لا بأمر المستخدم. */
+  auto: boolean;
+  /** أُلغي قبل أن يبدأ الاستماع فعلًا. */
+  cancelled: boolean;
+}
+
+export interface RecorderHandlers {
+  onStart?: () => void;
+  /** النص المتراكم كله: النهائي ثم المؤقت. */
+  onPartial?: (text: string) => void;
+  onDone: (text: string, meta: RecorderDoneMeta) => void;
+  onError: (code: string) => void;
+}
+
+export class RecitationRecorder {
+  private recognition: SpeechRecognitionLike | null = null;
+  private handlers: RecorderHandlers | null = null;
+  private finalText = "";
+  private lastHeard = "";
+  private finished = false;
+  private cancelled = false;
+  private stopping = false;
+
+  get active(): boolean {
+    return this.recognition !== null;
+  }
+
+  /**
+   * seed: نص سُمع في جلسة سابقة، نُكمل عليه بعد أن يتوقّف المتعرّف من نفسه
+   * في منتصف الآية.
+   */
+  start(handlers: RecorderHandlers, seed = ""): void {
+    this.handlers = handlers;
+    this.finalText = seed;
+    this.lastHeard = seed;
+    this.finished = false;
+    this.cancelled = false;
+    this.stopping = false;
+
+    const Ctor = getCtor();
+    if (!Ctor) {
+      handlers.onError("unsupported");
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      handlers.onError("insecure-or-unsupported");
+      return;
+    }
+
+    // نطلب إذن الميكروفون أولًا حتى تكون رسالة الخطأ واضحة ومحددة.
+    navigator.mediaDevices
+      .getUserMedia({ audio: true })
+      .then((stream) => {
+        stream.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch {
+            /* لا شيء */
+          }
+        });
+        if (!this.cancelled) this.begin(Ctor, handlers);
+      })
+      .catch((error: unknown) => {
+        if (this.cancelled) return;
+        this.finished = true;
+        const name = error instanceof Error ? error.name : "permission";
+        handlers.onError(name);
+      });
+  }
+
+  private begin(Ctor: SpeechRecognitionCtor, handlers: RecorderHandlers): void {
+    let recognition: SpeechRecognitionLike;
+    try {
+      recognition = new Ctor();
+    } catch {
+      this.finished = true;
+      handlers.onError("unsupported");
+      return;
+    }
+
+    this.recognition = recognition;
+    recognition.lang = "ar-SA";
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => handlers.onStart?.();
+
+    recognition.onresult = (event) => {
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        const text = result[0]?.transcript ?? "";
+        if (result.isFinal) this.finalText += " " + text;
+        else interim += " " + text;
+      }
+      this.lastHeard = (this.finalText + " " + interim).trim();
+      handlers.onPartial?.(this.lastHeard);
+    };
+
+    recognition.onerror = (event) => {
+      const code = event?.error || "unknown";
+      if (code === "no-speech" || code === "aborted") {
+        this.finish(handlers, true);
+        return;
+      }
+      this.recognition = null;
+      this.finished = true;
+      handlers.onError(code);
+    };
+
+    recognition.onend = () => {
+      if (this.finished) return;
+      this.finish(handlers, false);
+    };
+
+    try {
+      recognition.start();
+    } catch {
+      this.recognition = null;
+      this.finished = true;
+      handlers.onError("start-failed");
+    }
+  }
+
+  private finish(handlers: RecorderHandlers, silent: boolean): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.recognition = null;
+    // قد ينتهي المتعرّف قبل أن يرسل نتيجة نهائية، فلا نضيّع ما سمعه.
+    const text = this.finalText.trim() || this.lastHeard.trim();
+    handlers.onDone(text, {
+      silent: silent || !text,
+      auto: !this.stopping,
+      cancelled: false,
+    });
+  }
+
+  /**
+   * يبدأ آية جديدة داخل نفس جلسة الاستماع بلا إعادة تشغيل الميكروفون:
+   * يمسح النص المتراكم ويبدأ من seed (بداية الآية التالية إن سُمعت).
+   */
+  restartText(seed = ""): void {
+    this.finalText = seed;
+    this.lastHeard = seed;
+    this.stopping = false;
+  }
+
+  stop(): void {
+    const recognition = this.recognition;
+    if (recognition) {
+      this.stopping = true;
+      try {
+        recognition.stop();
+      } catch {
+        /* لا شيء */
+      }
+      return;
+    }
+
+    // ما زلنا ننتظر إذن الميكروفون: نلغي المحاولة بهدوء.
+    this.cancelled = true;
+    if (this.handlers && !this.finished) {
+      this.finished = true;
+      this.handlers.onDone("", { silent: true, auto: false, cancelled: true });
+    }
+  }
+
+  dispose(): void {
+    this.cancelled = true;
+    this.finished = true;
+    if (this.recognition) {
+      try {
+        this.recognition.abort();
+      } catch {
+        /* لا شيء */
+      }
+      this.recognition = null;
+    }
+  }
+}
+
+export function micErrorMessage(code: string): string {
+  switch (code) {
+    case "unsupported":
+      return "متصفحك لا يدعم التعرّف على الكلام. استخدم Chrome أو Edge على الكمبيوتر أو أندرويد، أو Safari على iOS 14.5 فأحدث.";
+    case "insecure-or-unsupported":
+      return "الصفحة لا تستطيع الوصول للميكروفون في هذه البيئة. افتح الموقع عبر https أو localhost وليس كملف محلي.";
+    case "NotAllowedError":
+    case "PermissionDeniedError":
+    case "not-allowed":
+    case "service-not-allowed":
+      return "لم يُسمح بالوصول إلى الميكروفون. اضغط على أيقونة القفل بجانب العنوان ثم الميكروفون ثم السماح، وأعد المحاولة.";
+    case "NotFoundError":
+    case "DevicesNotFoundError":
+    case "audio-capture":
+      return "لم يتم العثور على ميكروفون متصل بالجهاز.";
+    case "NotReadableError":
+    case "TrackStartError":
+      return "الميكروفون مشغول بتطبيق آخر. أغلق التطبيق الذي يستخدمه وأعد المحاولة.";
+    case "network":
+      return "تعذّر الوصول إلى خدمة التعرّف على الكلام (تحتاج إنترنت، وقد تحجبها بعض الشبكات). تحقق من الاتصال وأعد المحاولة.";
+    case "language-not-supported":
+      return "المتصفح لا يدعم التعرّف على العربية (ar-SA).";
+    case "start-failed":
+      return "تعذّر بدء التسجيل. أعد تحميل الصفحة وحاول مرة أخرى.";
+    default:
+      return `تعذّر التسجيل (${code}). تحقق من الميكروفون والاتصال ثم أعد المحاولة.`;
+  }
+}
