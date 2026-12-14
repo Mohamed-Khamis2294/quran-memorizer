@@ -4,7 +4,7 @@ import { HelpCircle, Sparkles, X } from "lucide-react";
 
 import { getJuzStartPage, getPage, getPageOfAyah } from "../utils/http";
 import { QuranReaders, surahNames } from "../utils/data";
-import { toArabicDigits } from "../utils/recitation";
+import { toArabicDigits, wordViewAt } from "../utils/recitation";
 import {
   TOTAL_PAGES,
   clampZoom,
@@ -269,18 +269,25 @@ const Quran = () => {
     if (!session.liveEnabled) return null;
 
     // عدد الكلمات المكشوفة يشمل ما كشفته التلاوة وما كشفته يدويًا
-    // («أظهر الكلمة» و«الآية كاملة»)، فيعمل الزران قبل بدء التسميع وأثنائه
-    // وبعد التوقف. وما لم يُكشف يبقى مخفيًا، وما كُشف في تسميع سابق لا يرجع.
-    if (word.position - 1 < session.revealed) {
-      const live = session.words[word.position - 1];
-      if (live) return live.status === "missing" ? "peek" : live.status;
-    }
-
-    return null;
+    // («أظهر الكلمة» و«الآية كاملة»).
+    //
+    // فرق جوهري: داخل مدى التلاوة تُعرض الكلمة بحالتها كما سُمعت، فالكلمة التي
+    // لم تُقل بعد تبقى فجوةً منقّطة لا نصًّا. وأما ما كشفته يدويًا فيُعرض نصًّا
+    // عاديًا. بلا هذا الفرق كانت أي كلمة يضعها المتعرّف في آخر الآية تُظهر
+    // كل ما قبلها نصًّا كاملًا وإن لم يكن القارئ قد تلاه.
+    return wordViewAt(
+      word.position - 1,
+      session.words,
+      session.result ? session.total : session.liveRevealed,
+      session.manualRevealed,
+    );
   }
 
-  // شريط التقدم يقيس الآية الحالية وحدها، لأن ما عداها لا يُعلَّم.
-  const progress = session.total ? Math.round((session.revealed / session.total) * 100) : 0;
+  // شريط التقدم يقيس الآية الحالية وحدها، ويعدّ ما وُضع فعلًا (أو ما كُشف
+  // يدويًا)، فلا يكتمل الشريط بفجوات لم تُقل.
+  const progress = session.total
+    ? Math.round((Math.min(session.total, Math.max(session.recognised, session.manualRevealed)) / session.total) * 100)
+    : 0;
 
   /* ------------------------------------------------------------ التنقل */
 

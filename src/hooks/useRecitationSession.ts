@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   LiveAligner,
   compareRecitation,
+  firstHiddenIndex,
   type RecitationResult,
   type WordResult,
 } from "../utils/recitation";
@@ -32,8 +33,17 @@ export type RecitationPhase = "idle" | "starting" | "listening" | "finishing" | 
 export interface RecitationSession {
   /** حالة كل كلمة كما وصلت المحاذاة الآن (أو كما انتهت في النتيجة). */
   words: WordResult[];
-  /** عدد الكلمات المكشوفة من بداية الآية. */
+  /** عدد الكلمات المكشوفة من بداية الآية (حيًّا أو يدويًا). */
   revealed: number;
+  /**
+   * حدّ الكشف الحيّ وحده: الكلمات قبل هذا الفهرس دخلت المدى المكشوف بالتلاوة.
+   * يُعرض كل منها بحالته، والناقصة تُعرض فجوةً لا نصًّا.
+   */
+  liveRevealed: number;
+  /** ما كُشف يدويًا بزرّي «أظهر الكلمة» و«الآية كاملة» (يُعرض نصًّا عاديًا). */
+  manualRevealed: number;
+  /** عدد الكلمات التي وضعها المتعرّف فعلًا في هذه الآية. */
+  recognised: number;
   total: number;
   complete: boolean;
   phase: RecitationPhase;
@@ -81,6 +91,7 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   const [words, setWords] = useState<WordResult[]>([]);
   const [liveRevealed, setLiveRevealed] = useState(0);
   const [manualRevealed, setManualRevealed] = useState(0);
+  const [placed, setPlaced] = useState(0);
   const [phase, setPhase] = useState<RecitationPhase>("idle");
   const [result, setResult] = useState<RecitationResult | null>(null);
   const [resultKey, setResultKey] = useState<string | null>(null);
@@ -118,6 +129,7 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
     const initial = alignerRef.current.update(seed);
     setWords(initial.words);
     setLiveRevealed(initial.revealed);
+    setPlaced(initial.placed);
     setManualRevealed(0);
     setResult(null);
     setResultKey(null);
@@ -233,6 +245,7 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
     const update = alignerRef.current.update(heard);
     setWords(update.words);
     setLiveRevealed(update.revealed);
+    setPlaced(update.placed);
   };
 
   onErrorRef.current = (code: string) => {
@@ -253,9 +266,11 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   useEffect(() => () => recorderRef.current?.dispose(), []);
 
   const revealNext = useCallback(() => {
-    setManualRevealed(Math.min(total, Math.max(liveRevealed, manualRevealed) + 1));
+    // نكشف أول كلمة ما زالت مخفية: فجوة داخل المدى المكشوف أو كلمة بعده.
+    const next = firstHiddenIndex(words, liveRevealed, total) + 1;
+    setManualRevealed((current) => Math.min(total, Math.max(current, next)));
     setPeeks((count) => count + 1);
-  }, [liveRevealed, manualRevealed, total]);
+  }, [liveRevealed, total, words]);
 
   const revealAll = useCallback(() => {
     setManualRevealed(total);
@@ -264,27 +279,29 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
 
   const togglePeek = useCallback(() => {
     if (peekOn) {
+      // إخفاء ما كُشف بيد لا ما سُمع: الكشف الحيّ يبقى كما هو.
       setPeekOn(false);
-      setManualRevealed(liveRevealed);
+      setManualRevealed(0);
       return;
     }
     setPeekOn(true);
     setFullOn(false);
-    setManualRevealed(Math.min(total, Math.max(liveRevealed, manualRevealed) + 1));
+    const next = firstHiddenIndex(words, liveRevealed, total) + 1;
+    setManualRevealed((current) => Math.min(total, Math.max(current, next)));
     setPeeks((count) => count + 1);
-  }, [liveRevealed, manualRevealed, peekOn, total]);
+  }, [liveRevealed, peekOn, total, words]);
 
   const toggleFull = useCallback(() => {
     if (fullOn) {
       setFullOn(false);
-      setManualRevealed(liveRevealed);
+      setManualRevealed(0);
       return;
     }
     setFullOn(true);
     setPeekOn(false);
     setManualRevealed(total);
     setPeeks((count) => count + 1);
-  }, [fullOn, liveRevealed, total]);
+  }, [fullOn, total]);
 
   const toggleLive = useCallback(() => {
     setLiveEnabled((previous) => {
@@ -295,11 +312,18 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   }, []);
 
   const revealed = result ? total : Math.min(total, Math.max(liveRevealed, manualRevealed));
+  // ما وُضع فعلًا لا حدّ الكشف: فجوة في آخر الآية لا تعني أن التسميع تقدّم.
+  const recognised = result
+    ? result.words.reduce((count, word) => (word.status === "missing" ? count : count + 1), 0)
+    : placed;
   const listening = phase === "listening" || phase === "starting" || phase === "finishing";
 
   return {
     words: result ? result.words : words,
     revealed,
+    liveRevealed: result ? total : liveRevealed,
+    manualRevealed,
+    recognised,
     total,
     complete: total > 0 && revealed >= total,
     phase,

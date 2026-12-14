@@ -302,6 +302,14 @@ interface AlignTailResult {
   /** فهرس أبعد كلمة تم الوصول إليها بأي مطابقة. */
   furthest: number;
   furthestHeard: number;
+  /**
+   * نهاية أول مقطع متصل من الكلمات الموضوعة بلا فجوة (فهرس مطلق + ١)، أو ٠.
+   * هو وحده الذي يجوز تثبيته (commit): الفجوة تعني أن المتعرّف لم يضع كلمة
+   * هناك، فلا يصح أن يُبنى على ما بعدها كأنه تسميع مؤكَّد من أول الآية.
+   */
+  prefixWords: number;
+  /** عدد كلمات المسموع المستهلكة حتى نهاية ذلك المقطع. */
+  prefixHeard: number;
 }
 
 /**
@@ -322,6 +330,9 @@ function alignTail(
   let furthest = -1;
   let furthestHeard = 0;
   let lastExpected = -1;
+  let prefixWords = 0;
+  let prefixHeard = 0;
+  let prefixOpen = true;
 
   for (const op of ops) {
     if (op.type === "ok") {
@@ -339,6 +350,10 @@ function alignTail(
       furthest = abs;
       furthestHeard = lastOkHeard;
       lastExpected = abs;
+      if (prefixOpen) {
+        prefixWords = abs + 1;
+        prefixHeard = lastOkHeard;
+      }
     } else if (op.type === "sub") {
       const sim = similarity(expected[op.exp].norm, heard[op.heard].norm);
       const abs = expBase + op.exp;
@@ -351,8 +366,14 @@ function alignTail(
       furthest = abs;
       furthestHeard = heardBase + op.heard + 1;
       lastExpected = abs;
+      if (prefixOpen) {
+        prefixWords = abs + 1;
+        prefixHeard = furthestHeard;
+      }
     } else if (op.type === "missing") {
       lastExpected = expBase + op.exp;
+      // أول فجوة تُغلق المقطع المتصل: ما بعدها لا يُثبَّت حتى تُملأ.
+      prefixOpen = false;
     } else {
       extras.push({
         raw: heard[op.heard].raw,
@@ -387,7 +408,7 @@ function alignTail(
     }
   }
 
-  return { extras, lastOk, lastOkHeard, furthest, furthestHeard };
+  return { extras, lastOk, lastOkHeard, furthest, furthestHeard, prefixWords, prefixHeard };
 }
 
 function countWords(words: WordResult[]): Record<WordStatus, number> {
@@ -425,10 +446,96 @@ export function compareRecitation(expectedText: string, heardText: string): Reci
 /** نتيجة الكشف الحيّ في لحظة ما. */
 export interface LiveReveal {
   words: WordResult[];
-  /** عدد كلمات الآية المكشوفة من بدايتها. */
+  /**
+   * حدّ الكشف: كل كلمة قبل هذا الفهرس داخلة في المدى المكشوف.
+   * الكلمة داخله تُعرض بحالتها، والناقصة تُعرض فجوة لا نصًّا.
+   */
   revealed: number;
+  /** عدد الكلمات التي وضعها المتعرّف فعلًا (غير الناقصة). */
+  placed: number;
   total: number;
   done: boolean;
+}
+
+/**
+ * أقصى عدد كلمات ناقصة نقبلها داخل المدى المكشوف قبل أن نتوقف عن التقدّم.
+ *
+ * الغرض: كلمة واحدة يضعها المتعرّف قرب آخر الآية (اسم جليل أو حرف جرّ متكرر)
+ * كانت تكفي لجعل حدّ الكشف يقفز إلى نهاية الآية، فتظهر كلمات لم تُقل بعد.
+ * بحدّ صغير كهذا يبقى التقدّم ملازمًا لما سُمع فعلًا، ولا يمنع فجوةً أو فجوتين
+ * سبّبهما المتعرّف من إكمال الكشف.
+ */
+export const MAX_GAP_AHEAD = 3;
+
+/**
+ * حدّ الكشف من الحالات: نمشي على الكلمات بالترتيب، ونتقدّم فقط إذا كانت
+ * الفجوة قبل الكلمة الموضوعة صغيرة، ونتوقف عند أول فجوة كبيرة.
+ */
+export function revealBoundary(words: WordResult[], total: number): number {
+  let boundary = 0;
+
+  for (let i = 0; i < total; i++) {
+    const word = words[i];
+    if (!word || word.status === "missing") continue;
+    if (i - boundary > MAX_GAP_AHEAD) break;
+    boundary = i + 1;
+  }
+
+  return boundary;
+}
+
+/** عدد الكلمات التي وضعها المتعرّف في مواضعها (غير الناقصة). */
+export function countPlaced(words: WordResult[], total: number): number {
+  let placed = 0;
+  for (let i = 0; i < total; i++) {
+    const word = words[i];
+    if (word && word.status !== "missing") placed += 1;
+  }
+  return placed;
+}
+
+/**
+ * أول فهرس كلمة ما زالت مخفية: فجوة داخل المدى المكشوف، أو كلمة بعده.
+ * يُستخدم لزرّ «أظهر الكلمة» فيكشف الكلمة التالية المخفية وحدها.
+ */
+export function firstHiddenIndex(
+  words: WordResult[],
+  liveBoundary: number,
+  total: number,
+): number {
+  for (let i = 0; i < total; i++) {
+    const word = words[i];
+    const shown = i < liveBoundary && word && word.status !== "missing";
+    if (!shown) return i;
+  }
+  return total;
+}
+
+/**
+ * ما يُعرض لكلمة واحدة في الصفحة:
+ *  - حالتها إن سمعها المتعرّف في موضعها (أخضر/أحمر/قريب)،
+ *  - أو "peek" إن كُشفت يدويًا بزرّ «أظهر الكلمة» أو «الآية كاملة»،
+ *  - أو "missing" فتبقى فجوةً منقّطة بلا حروف،
+ *  - أو null فتبقى مخفية.
+ */
+export function wordViewAt(
+  index: number,
+  words: WordResult[],
+  liveBoundary: number,
+  manualRevealed: number,
+): WordStatus | "peek" | null {
+  const word = words[index];
+  const heard = Boolean(word) && word.status !== "missing";
+
+  if (index < liveBoundary) {
+    // كلمة سُمعت: تُعرض بحالتها مهما كان الكشف اليدوي، فيبقى لونها صحيحًا.
+    if (heard) return word.status;
+    // فجوة سمعها المتعرّف ناقصة: تبقى فجوة حتى يكشفها القارئ بيده.
+    return index < manualRevealed ? "peek" : "missing";
+  }
+
+  if (index < manualRevealed) return "peek";
+  return null;
 }
 
 /** أقصى عدد كلمات مسموعة نُبقيها غير معتمدة قبل أن نثبّت ما وصلنا إليه. */
@@ -494,10 +601,12 @@ export class LiveAligner {
       let commitWords = -1;
       let commitHeard = 0;
 
-      if (tail.lastOk >= 0) {
-        // كل ما قبل آخر مطابقة تامة ثابت: ناعتمده ولا نلمسه بعد ذلك.
-        commitWords = tail.lastOk + 1;
-        commitHeard = tail.lastOkHeard;
+      if (tail.prefixWords > 0) {
+        // أول مقطع متصل بلا فجوة ثابت: ناعتمده ولا نلمسه بعد ذلك. أمّا ما بعد
+        // فجوة فلا يُثبَّت، حتى لا تعلق مطابقة عابرة (كلمة مشتركة وضعها المتعرّف
+        // في آخر الآية) فتظل الآية مكشوفة من آخرها بعد أن يصحّ النص.
+        commitWords = tail.prefixWords;
+        commitHeard = tail.prefixHeard;
       } else if (tail.furthest >= 0 && heard.length - this.heardUsed > MAX_PENDING_HEARD) {
         // خرج عن النص طويلًا: نثبّت ما وصل إليه حتى لا يكبر الذيل بلا حد.
         commitWords = tail.furthest + 1;
@@ -512,14 +621,15 @@ export class LiveAligner {
       }
     }
 
-    let revealed = 0;
-    for (let i = 0; i < words.length; i++) {
-      if (words[i].status !== "missing") revealed = i + 1;
-    }
+    // حدّ الكشف يتقدّم مع ما وُضع بالترتيب من أول الآية، لا مع أبعد كلمة
+    // وُضعت في أي موضع منها. وإلا كشفت كلمة واحدة قرب النهاية بقية الآية.
+    const revealed = revealBoundary(words, this.total);
+    const placed = countPlaced(words, this.total);
 
     return {
       words,
       revealed,
+      placed,
       total: this.total,
       done: this.total > 0 && revealed >= this.total,
     };

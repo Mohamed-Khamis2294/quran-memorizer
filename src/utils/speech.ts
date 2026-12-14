@@ -46,6 +46,16 @@ interface SpeechRecognitionLike {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
+/**
+ * كم مرة نعيد تشغيل المتعرّف من نفسه بلا كلام جديد قبل أن نعتبر الجلسة
+ * منتهية. المتعرّف على أندرويد ينهي الجلسة بعد صمت قصير، فإعادة التشغيل هي
+ * القاعدة لا الاستثناء؛ والحدّ يمنع حلقة لا تنتهي إذا رفض المحرّك أن يعمل.
+ */
+const MAX_AUTO_RESTARTS = 6;
+
+/** مهلة قصيرة قبل إعادة التشغيل، حتى يُغلق المحرّك جلسته السابقة فعلًا. */
+const RESTART_DELAY_MS = 300;
+
 function getCtor(): SpeechRecognitionCtor | undefined {
   const w = window as unknown as {
     SpeechRecognition?: SpeechRecognitionCtor;
@@ -83,11 +93,17 @@ export interface RecorderHandlers {
 export class RecitationRecorder {
   private recognition: SpeechRecognitionLike | null = null;
   private handlers: RecorderHandlers | null = null;
+  private Ctor: SpeechRecognitionCtor | null = null;
   private finalText = "";
   private lastHeard = "";
   private finished = false;
   private cancelled = false;
   private stopping = false;
+  /** كم مرة أعدنا تشغيل المتعرّف من نفسه بلا كلمات جديدة. */
+  private autoRestarts = 0;
+  /** طول النص عند آخر إعادة تشغيل، فلا يُصفَّر العدّاد إلا بنص جديد. */
+  private heardMark = 0;
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
 
   get active(): boolean {
     return this.recognition !== null;
@@ -104,6 +120,9 @@ export class RecitationRecorder {
     this.finished = false;
     this.cancelled = false;
     this.stopping = false;
+    this.autoRestarts = 0;
+    this.heardMark = seed.length;
+    this.clearRestart();
 
     const Ctor = getCtor();
     if (!Ctor) {
@@ -114,6 +133,8 @@ export class RecitationRecorder {
       handlers.onError("insecure-or-unsupported");
       return;
     }
+
+    this.Ctor = Ctor;
 
     // نطلب إذن الميكروفون أولًا حتى تكون رسالة الخطأ واضحة ومحددة.
     navigator.mediaDevices
@@ -163,37 +184,103 @@ export class RecitationRecorder {
         else interim += " " + text;
       }
       this.lastHeard = (this.finalText + " " + interim).trim();
+
+      // نص جديد يصفّر عدّاد إعادة التشغيل: طالما الكلام يزيد فالجلسة تتقدّم.
+      if (this.lastHeard.length > this.heardMark) {
+        this.heardMark = this.lastHeard.length;
+        this.autoRestarts = 0;
+      }
+
       handlers.onPartial?.(this.lastHeard);
     };
 
     recognition.onerror = (event) => {
       const code = event?.error || "unknown";
+      // "no-speech" و"aborted" ليسا عطلًا: متعرّف أندرويد ينهي الجلسة بعد
+      // صمت قصير. نعيد التشغيل بدل إنهاء التسميع، إلا إذا طلب القارئ التوقف.
       if (code === "no-speech" || code === "aborted") {
-        this.finish(handlers, true);
+        this.recognition = null;
+        if (this.stopping || this.cancelled || this.finished) {
+          this.finish(handlers, false);
+          return;
+        }
+        this.scheduleRestart(handlers);
         return;
       }
       this.recognition = null;
       this.finished = true;
+      this.clearRestart();
       handlers.onError(code);
     };
 
     recognition.onend = () => {
       if (this.finished) return;
-      this.finish(handlers, false);
+      this.recognition = null;
+
+      // انتهى بأمر القارئ («أوقف»): هذه نهاية التسميع ونُخرج النتيجة.
+      if (this.stopping || this.cancelled) {
+        this.finish(handlers, false);
+        return;
+      }
+
+      // انتهى من نفسه في منتصف الآية (صمت، أو انتهاء جلسة المتعرّف): لا ننهي
+      // التسميع، بل نعيد الاستماع ونكمل على النص الذي سُمع. وإلا توقّف التسميع
+      // بعد أول كلمة وحدها.
+      this.scheduleRestart(handlers);
     };
 
     try {
       recognition.start();
     } catch {
       this.recognition = null;
+      // فشل إعادة تشغيل تلقائية غالبًا مؤقت (المحرّك ما زال يغلق الجلسة
+      // السابقة)؛ نجرّب مرة أخرى ضمن الحدّ، ولا نُعلن عطلًا إلا في البداية.
+      if (this.autoRestarts > 0) {
+        this.scheduleRestart(handlers);
+        return;
+      }
       this.finished = true;
       handlers.onError("start-failed");
     }
   }
 
+  private clearRestart(): void {
+    if (this.restartTimer !== null) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+  }
+
+  /** إعادة تشغيل مؤجلة قصيرة، بحدّ أعلى للمحاولات المتتالية بلا كلام جديد. */
+  private scheduleRestart(handlers: RecorderHandlers): void {
+    if (this.finished || this.stopping || this.cancelled) return;
+    if (this.restartTimer !== null) return;
+
+    if (this.autoRestarts >= MAX_AUTO_RESTARTS) {
+      this.finish(handlers, this.lastHeard.trim().length === 0);
+      return;
+    }
+
+    const Ctor = this.Ctor;
+    if (!Ctor) {
+      this.finished = true;
+      handlers.onError("unsupported");
+      return;
+    }
+
+    this.autoRestarts += 1;
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      if (this.finished || this.stopping || this.cancelled) return;
+      this.heardMark = this.lastHeard.length;
+      this.begin(Ctor, handlers);
+    }, RESTART_DELAY_MS);
+  }
+
   private finish(handlers: RecorderHandlers, silent: boolean): void {
     if (this.finished) return;
     this.finished = true;
+    this.clearRestart();
     this.recognition = null;
     // قد ينتهي المتعرّف قبل أن يرسل نتيجة نهائية، فلا نضيّع ما سمعه.
     const text = this.finalText.trim() || this.lastHeard.trim();
@@ -215,6 +302,8 @@ export class RecitationRecorder {
   }
 
   stop(): void {
+    const wasRestarting = this.restartTimer !== null;
+    this.clearRestart();
     const recognition = this.recognition;
     if (recognition) {
       this.stopping = true;
@@ -223,6 +312,13 @@ export class RecitationRecorder {
       } catch {
         /* لا شيء */
       }
+      return;
+    }
+
+    // بين إعادتين (أو بعد انتهاء المحرّك): ما سُمع يُحفظ كنتيجة، لا يُرمى.
+    if (wasRestarting && (this.finalText.trim() || this.lastHeard.trim())) {
+      this.stopping = true;
+      if (this.handlers) this.finish(this.handlers, false);
       return;
     }
 
@@ -237,6 +333,7 @@ export class RecitationRecorder {
   dispose(): void {
     this.cancelled = true;
     this.finished = true;
+    this.clearRestart();
     if (this.recognition) {
       try {
         this.recognition.abort();
