@@ -8,7 +8,7 @@
  * ما لا يُخزَّن:
  *   - صفحات المصحف التي لم تُفتح بعد، وأي طلب غير GET.
  */
-const VERSION = "v2";
+const VERSION = "v3";
 const SHELL_CACHE = `quran-shell-${VERSION}`;
 const API_CACHE = `quran-api-${VERSION}`;
 

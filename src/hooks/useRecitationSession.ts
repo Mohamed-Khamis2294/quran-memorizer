@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   LiveAligner,
+  budgetWords,
   compareRecitation,
   firstHiddenIndex,
+  firstWords,
+  gatedReveal,
+  buildExpectedWords,
   type RecitationResult,
   type WordResult,
 } from "../utils/recitation";
@@ -30,6 +34,33 @@ import { loadLiveReveal, saveLiveReveal } from "../utils/storage";
 
 export type RecitationPhase = "idle" | "starting" | "listening" | "finishing" | "result";
 
+/**
+ * سرعة التلاوة المفترضة عند تقييد الكشف بالصوت: ٣ كلمات في الثانية.
+ * أعلى من إيقاع التلاوة المعتاد (٢–٢٫٥) حتى لا تتأخّر الكلمات عن صوته،
+ * فأسوأ ما يفعله التساهل أن يتقدّم كلمة أو كلمتين عن آخر ما نطق.
+ */
+/**
+ * سرعة التلاوة المفترضة عند تقييد الكشف بالصوت تُعرَّف في utils/recitation
+ * (WORDS_PER_SECOND) مع بقية قواعد الكشف، لتُختبر معها.
+ */
+
+/** كل كم يُرفَع الكشف كلمةً واحدة حين تكون ميزانية الصوت هي الحدّ. */
+const REVEAL_TICK_MS = 250;
+
+/** أرقام التشخيص التي تُعرض في لوحة «النص الذي سُمِع». */
+export interface RecitationStats {
+  /** عدد نتائج المتعرّف. */
+  results: number;
+  /** عدد كلمات النص المتراكم. */
+  transcriptWords: number;
+  /** الزمن الذي سُمع فيه صوت فعلًا. */
+  voicedMs: number;
+  /** هل تقييد الكشف بالصوت يعمل في هذه الجلسة؟ */
+  gateOn: boolean;
+}
+
+const EMPTY_STATS: RecitationStats = { results: 0, transcriptWords: 0, voicedMs: 0, gateOn: false };
+
 export interface RecitationSession {
   /** حالة كل كلمة كما وصلت المحاذاة الآن (أو كما انتهت في النتيجة). */
   words: WordResult[];
@@ -44,6 +75,8 @@ export interface RecitationSession {
   manualRevealed: number;
   /** عدد الكلمات التي وضعها المتعرّف فعلًا في هذه الآية. */
   recognised: number;
+  /** أرقام التشخيص (نتائج، كلمات النص، ثواني الصوت، هل التقييد بالصوت يعمل). */
+  stats: RecitationStats;
   total: number;
   complete: boolean;
   phase: RecitationPhase;
@@ -105,8 +138,16 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   const [peeks, setPeeks] = useState(0);
   const [peekOn, setPeekOn] = useState(false);
   const [fullOn, setFullOn] = useState(false);
+  const [stats, setStats] = useState<RecitationStats>(EMPTY_STATS);
 
   const recorderRef = useRef<RecitationRecorder | null>(null);
+  /**
+   * الكشف المعروض الآن. يختلف عن حدّ المحاذاة: المحاذاة تقول ما سمعه المتعرّف،
+   * وهذا يقول ما جاز كشفه منه، بعد تقييده بالصوت الذي سُمع فعلًا.
+   */
+  const displayRef = useRef(0);
+  /** حدّ الكشف الذي تسمح به المحاذاة وحدها. */
+  const boundaryRef = useRef(0);
   const supported = isSpeechSupported();
   const secure = isSecureContextOk();
 
@@ -123,11 +164,24 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   const onErrorRef = useRef<(code: string) => void>(() => {});
   const beginRef = useRef<(seed: string) => void>(() => {});
 
+  /** تعيين الكشف المعروض (لا يقبل نقصًا ولا زيادة على عدد كلمات الآية). */
+  const applyReveal = useCallback(
+    (next: number) => {
+      const clamped = Math.max(0, Math.min(total, Math.floor(next)));
+      if (clamped === displayRef.current) return;
+      displayRef.current = clamped;
+      setLiveRevealed(clamped);
+    },
+    [total],
+  );
+
   /** تصفير عرض الآية الحالية: كشف مخفي بالكامل (أو من بداية مُمرَّرة). */
   const resetAyahState = useCallback((seed = "") => {
     alignerRef.current.reset();
     const initial = alignerRef.current.update(seed);
     setWords(initial.words);
+    displayRef.current = initial.revealed;
+    boundaryRef.current = initial.revealed;
     setLiveRevealed(initial.revealed);
     setPlaced(initial.placed);
     setManualRevealed(0);
@@ -140,6 +194,7 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
     setPeeks(0);
     setPeekOn(false);
     setFullOn(false);
+    setStats(EMPTY_STATS);
   }, []);
 
   const begin = useCallback((seed: string) => {
@@ -164,8 +219,16 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   beginRef.current = begin;
 
   const handleDone = useCallback((heard: string, meta: RecorderDoneMeta) => {
+    const recorder = recorderRef.current;
+    const measured = recorder?.stats ?? { results: 0, voicedMs: 0, gateUsable: false };
     recorderRef.current = null;
     setLive("");
+    setStats({
+      results: measured.results,
+      voicedMs: measured.voicedMs,
+      transcriptWords: buildExpectedWords(heard).length,
+      gateOn: measured.gateUsable,
+    });
 
     if (meta.cancelled) {
       setPhase("idle");
@@ -182,7 +245,22 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
       return;
     }
 
-    const next = compareRecitation(textRef.current, heard);
+    /*
+     * لا نُقيّم إلا ما جاز كشفه: النص يُقصَر على عدد الكلمات التي وصل إليها
+     * الكشف أثناء التلاوة. بدون ذلك يكفي نصّ من آية محفوظة يعيده المتعرّف بعد
+     * كلمة واحدة ليعطي الملخص دقة كاملة عن تلاوة لم تحدث.
+     */
+    const budget = measured.gateUsable
+      ? budgetWords(measured.voicedMs)
+      : displayRef.current;
+    // ما ظهر على الشاشة داخل في التقييم دائمًا: لا يصحّ أن يرى سبع كلمات ويُحسب عليه ستًّا.
+    const credited = Math.max(
+      displayRef.current,
+      Math.min(total, Math.min(boundaryRef.current, budget)),
+    );
+    applyReveal(credited);
+
+    const next = compareRecitation(textRef.current, firstWords(heard, credited));
     if (!next.total) {
       setPhase("idle");
       setError("تعذّر تحضير كلمات الآية للمقارنة. أعد تحميل الصفحة وحاول مرة أخرى.");
@@ -206,7 +284,7 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
     setNotice(null);
     setError(null);
     setPhase("result");
-  }, []);
+  }, [applyReveal, total]);
   onDoneRef.current = handleDone;
 
   const start = useCallback(() => {
@@ -243,9 +321,26 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   onPartialRef.current = (heard: string) => {
     setLive(heard);
     const update = alignerRef.current.update(heard);
+    boundaryRef.current = update.revealed;
     setWords(update.words);
-    setLiveRevealed(update.revealed);
     setPlaced(update.placed);
+
+    const measured = recorderRef.current?.stats ?? { results: 0, voicedMs: 0, gateUsable: false };
+
+    // ميزانية الصوت: كم كلمة يجوز أن تكون ظهرت بعد هذا القدر من الكلام.
+    // إن لم يصلح المقياس فلا ميزانية، ويبقى سقف النتيجة الواحدة وحده.
+    const budget = measured.gateUsable
+      ? budgetWords(measured.voicedMs)
+      : Number.POSITIVE_INFINITY;
+
+    applyReveal(gatedReveal(update.revealed, budget, displayRef.current));
+
+    setStats({
+      results: measured.results,
+      voicedMs: measured.voicedMs,
+      transcriptWords: buildExpectedWords(heard).length,
+      gateOn: measured.gateUsable,
+    });
   };
 
   onErrorRef.current = (code: string) => {
@@ -264,6 +359,30 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   }, [aligner, resetAyahState]);
 
   useEffect(() => () => recorderRef.current?.dispose(), []);
+
+  /*
+   * الكشف المقيَّد بالصوت يتقدّم بالوقت لا بالنتائج: المتعرّف قد يعيد آية كاملة
+   * في نتيجة واحدة ثم يسكت، فلو انتظرنا نتيجة تالية لما ظهر شيء بعدها. هنا
+   * يرتفع الكشف كلمةً كل ربع ثانية ما دام الصوت يتراكم، ولا يتجاوز ميزانيته.
+   * ولا يعمل هذا إلّا إذا كان مقياس الصوت صالحًا: إن تعطّل، لا تقدّم بالوقت
+   * أبدًا، ويبقى سقف النتيجة الواحدة وحده كما كان التطبيق قبل التقييد.
+   */
+  useEffect(() => {
+    if (phase !== "listening" && phase !== "starting") return;
+
+    const timer = window.setInterval(() => {
+      const measured = recorderRef.current?.stats;
+      if (!measured?.gateUsable) return;
+
+      const budget = budgetWords(measured.voicedMs);
+      const target = Math.min(boundaryRef.current, budget);
+      if (target > displayRef.current) {
+        applyReveal(Math.min(target, displayRef.current + 1));
+      }
+    }, REVEAL_TICK_MS);
+
+    return () => window.clearInterval(timer);
+  }, [phase, applyReveal]);
 
   const revealNext = useCallback(() => {
     // نكشف أول كلمة ما زالت مخفية: فجوة داخل المدى المكشوف أو كلمة بعده.
@@ -326,6 +445,7 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
     recognised,
     total,
     complete: total > 0 && revealed >= total,
+    stats,
     phase,
     active: phase !== "idle",
     listening,

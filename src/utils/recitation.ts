@@ -635,3 +635,39 @@ export class LiveAligner {
     };
   }
 }
+
+/** أول `count` كلمة من نصّ مسموع، بتقطيع المحاذاة نفسه. */
+export function firstWords(text: string, count: number): string {
+  if (count <= 0) return "";
+  return buildExpectedWords(text)
+    .slice(0, count)
+    .map((word) => word.raw)
+    .join(" ");
+}
+
+/*
+ * تقييد الكشف بالصوت المسموع.
+ *
+ * المتعرّف على الكلام قد يعيد آية كاملة محفوظة بعد كلمة واحدة، ولا شيء في
+ * واجهته يدلّ على ذلك. الميزانية هنا تجعل الكشف ملازمًا لزمن الصوت الحقيقي:
+ * لا تظهر كلمة لم يُنطق ما يقابلها زمنًا، ولا تظهر آية كاملة في إطار واحد.
+ */
+export const WORDS_PER_SECOND = 3;
+
+/** أقصى عدد كلمات تُكشف في نتيجة واحدة، حتى لو تعطّل مقياس الصوت. */
+export const MAX_NEW_WORDS_PER_RESULT = 4;
+
+/** ميزانية الكشف (بالكلمات) من زمن الصوت المسموع بالمللي ثانية. */
+export function budgetWords(voicedMs: number, wordsPerSecond = WORDS_PER_SECOND): number {
+  if (!Number.isFinite(voicedMs) || voicedMs <= 0) return 0;
+  return Math.floor((voicedMs / 1000) * wordsPerSecond);
+}
+
+/**
+ * الكشف المعروض بعد ثلاثة قيود: ما وضعته المحاذاة، وما تسمح به ميزانية الصوت،
+ * وسقف الزيادة في النتيجة الواحدة. `budget` = Infinity حين يتعطّل مقياس الصوت،
+ * فيبقى سقف النتيجة الواحدة وحده يعمل.
+ */
+export function gatedReveal(boundary: number, budget: number, shown: number): number {
+  return Math.max(0, Math.min(boundary, budget, shown + MAX_NEW_WORDS_PER_RESULT));
+}

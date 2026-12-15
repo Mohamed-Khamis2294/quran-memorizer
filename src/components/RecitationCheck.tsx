@@ -26,6 +26,48 @@ const COUNT_LABELS: Array<[WordStatus | "extra", string, string]> = [
   ["extra", "زائدة", "text-orange-600 dark:text-orange-300"],
 ];
 
+/** بصمة البناء المعروض: اسم الملف المُجزّأ الذي حُمّل فعلًا. */
+function buildTag(): string {
+  if (typeof document === "undefined") return "—";
+  const script = document.querySelector<HTMLScriptElement>('script[type="module"][src]');
+  const src = script?.src ?? "";
+  const match = src.match(/index-([A-Za-z0-9_-]+)\.js/);
+  if (match) return match[1];
+  return src ? "dev" : "—";
+}
+
+const BUILD_TAG = buildTag();
+
+/**
+ * النص الذي سُمِع وأرقام التشخيص تحته.
+ *
+ * الأرقام هنا ليست للقارئ في تلاوته، بل لتقرير يصل إلينا إن تكرّر الخطأ: أي
+ * بناء يُشتغل عليه، وكم نتيجة أعاد المتعرّف، وكم كلمة في نصّه، وكم ثانية صوت
+ * حقيقية سُمعت. من غيرها يبقى أي تقرير «الكلمات تظهر» تخمينًا.
+ */
+const RecitationLog = ({ session }: { session: RecitationSession }) => {
+  const { stats } = session;
+  if (!session.transcript && stats.results === 0) return null;
+
+  const voiced = (stats.voicedMs / 1000).toFixed(1);
+
+  return (
+    <details className="text-right text-xs text-stone-500 dark:text-stone-400">
+      <summary className="cursor-pointer">النص الذي سُمِع</summary>
+      {session.transcript && (
+        <p className="mt-1 rounded-lg bg-stone-50 p-2 text-stone-700 dark:bg-stone-800/60 dark:text-stone-200">
+          {session.transcript}
+        </p>
+      )}
+      <p className="mt-1 leading-5 text-[11px] text-stone-500 dark:text-stone-400">
+        بناء {BUILD_TAG} · نتائج {toArabicDigits(stats.results)} · كلمات النص{" "}
+        {toArabicDigits(stats.transcriptWords)} · صوت {toArabicDigits(voiced)} ث · تقييد
+        بالصوت: {stats.gateOn ? "يعمل" : "متوقف"}
+      </p>
+    </details>
+  );
+};
+
 /** بطاقة التسميع: الحالة أثناء الاستماع، وملخص الجلسة بعد انتهاء الآية. */
 const RecitationCheck = ({
   session,
@@ -109,6 +151,9 @@ const RecitationCheck = ({
             <Mic size={13} />
             متابعة التسميع
           </button>
+          <div className="mt-2 text-amber-900/80 dark:text-amber-100/80">
+            <RecitationLog session={session} />
+          </div>
         </div>
       )}
 
@@ -213,14 +258,7 @@ const RecitationCheck = ({
             </button>
           </div>
 
-          {session.transcript && (
-            <details className="text-right text-xs text-stone-500 dark:text-stone-400">
-              <summary className="cursor-pointer">النص الذي سُمِع</summary>
-              <p className="mt-1 rounded-lg bg-stone-50 p-2 text-stone-700 dark:bg-stone-800/60 dark:text-stone-200">
-                {session.transcript}
-              </p>
-            </details>
-          )}
+          <RecitationLog session={session} />
         </div>
       )}
 
