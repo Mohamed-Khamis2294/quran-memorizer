@@ -1,13 +1,7 @@
 /**
- * غلاف صغير حول Web Speech API (SpeechRecognition) بلغة عربية ar-SA.
- *
- * يعطي المستمع ثلاث إشارات: بدء الاستماع، النص المتراكم حتى الآن (نهائي + مؤقت)،
- * والانتهاء مع بيان سبب الانتهاء حتى تعرف الواجهة هل أوقفها المستخدم أم توقّف
- * المتعرّف من نفسه.
- *
- * جلسة استماع واحدة لكل ضغطة من القارئ: لا إعادة تشغيل تلقائية ولا مؤقّتات.
- * إن أنهى المحرّك جلسته في منتصف الآية، انتهى التسميع بما سُمع وعُرض على القارئ
- * «متابعة التسميع» ليُكمل بضغطة واحدة من حيث وقف، ويكمل النص المتراكم.
+ * غلاف حول Web Speech API للتسميع باللغة العربية.
+ * لا نطلب getUserMedia مسبقًا؛ SpeechRecognition يطلب الإذن عند start()
+ * وهذا يتجنب تأخير بدء التسجيل ومشكلات gesture على بعض متصفحات الموبايل.
  */
 
 interface SpeechAlternative {
@@ -50,222 +44,78 @@ interface SpeechRecognitionLike {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
-/** تسوية المسافات، فالمقارنة تجري على الكلمات لا على الفراغات. */
-function squash(text: string): string {
-  return String(text || "").replace(/\s+/g, " ").trim();
-}
-
-function startsWithWords(text: string[], prefix: string[]): boolean {
-  if (prefix.length === 0 || prefix.length > text.length) return false;
-  for (let i = 0; i < prefix.length; i++) {
-    if (text[i] !== prefix[i]) return false;
-  }
-  return true;
-}
-
-/**
- * أطول تداخل بين آخر كلمات ما عندنا وأول كلمات المقطع الجديد.
- *
- * المتعرّف يعيد آخر عبارة قالها بعد كل إعادة تشغيل لجلسة الاستماع (وأندرويد
- * ينهي الجلسة كثيرًا). بلا هذا التداخل تُكتب العبارة مرتين، فيرى المحاذي كلمات
- * زائدة ويضطرب المؤشّر.
- */
-function overlapWords(a: string[], b: string[]): number {
-  const max = Math.min(a.length, b.length);
-  for (let k = max; k > 0; k--) {
-    let same = true;
-    for (let i = 0; i < k; i++) {
-      if (a[a.length - k + i] !== b[i]) {
-        same = false;
-        break;
-      }
-    }
-    if (same) return k;
-  }
-  return 0;
-}
-
-/** مسافة ليفنشتاين على الكلمات: كم كلمة يجب تغييرها لتصل من نص إلى نص. */
-function wordDistance(a: string[], b: string[]): number {
-  const n = a.length;
-  const m = b.length;
-  if (!n) return m;
-  if (!m) return n;
-
-  let prev = Array.from({ length: m + 1 }, (_, j) => j);
-  let cur = new Array<number>(m + 1);
-
-  for (let i = 1; i <= n; i++) {
-    cur[0] = i;
-    for (let j = 1; j <= m; j++) {
-      cur[j] = Math.min(
-        prev[j] + 1,
-        cur[j - 1] + 1,
-        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
-      );
-    }
-    const swap = prev;
-    prev = cur;
-    cur = swap;
-  }
-
-  return prev[m];
-}
-
-/**
- * يدمج نص نتيجة جديدة في النص المتراكم.
- *
- * متعرّف أندرويد لا يعطي دائمًا نصًّا تراكميًّا: قد يعيد النص كله من أوله في كل
- * حدث، وقد يعطي في كل حدث مقطعًا جديدًا وحده. القاعدة هنا من شكل النص نفسه، لا
- * من نوع الجهاز، فهي واحدة على اللاب وعلى الموبايل:
- *
- *  ١) الجديد يبدأ بما عندنا  → نص تراكمي: يحلّ محلّه (وفيه تصحيح في آخره).
- *  ٢) ما عندنا يبدأ بالجديد  → نسخة أقصر من النص نفسه: نُبقي الأطول.
- *  ٣) النصان متقاربان جدًّا (نصّان طويلان بفارق كلمتين فأقل) → النص نفسه بعد
- *     تصحيح في وسطه: يحلّ محلّه، فلا نُكرّر العبارة.
- *  ٤) وإلا → مقطع جديد يُضاف، مع حذف التداخل: إن كان أوله يعيد آخر ما عندنا
- *     (وهو ما يفعله المتعرّف بعد كل إعادة تشغيل) لا نُكرّر تلك الكلمات.
- *
- * النص لا يُصفَّر بين إعادات التشغيل: كل جلسة استماع تكمل ما قبلها، والمصفوفة
- * تبدأ فارغة عند كل جلسة لأن المتعرّف نفسه يبدأ من جديد.
- *
- * بلا هذا القرار كان كل حدث يُلحق بنهاية النص، فجهاز يعيد النص كله من أوله
- * يتضاعف نصه، وجهاز يعطي مقاطع تُقرأ كأن التسميع عاد إلى البداية.
- */
-export function mergeHeardText(prev: string, next: string): string {
-  const a = squash(prev);
-  const b = squash(next);
-
-  if (!b) return a;
-  if (!a) return b;
-  if (a === b) return a;
-
-  const aw = a.split(" ");
-  const bw = b.split(" ");
-
-  if (startsWithWords(bw, aw)) return b;
-  if (startsWithWords(aw, bw)) return a;
-
-  if (
-    aw.length >= 4 &&
-    bw.length >= 4 &&
-    Math.abs(aw.length - bw.length) <= 2 &&
-    wordDistance(aw, bw) <= 2
-  ) {
-    return b;
-  }
-
-  // مقطع جديد: يُضاف بعد حذف ما يعيده من آخر كلامنا.
-  const overlap = overlapWords(aw, bw);
-  if (overlap >= bw.length) return a;
-  return overlap > 0 ? `${a} ${bw.slice(overlap).join(" ")}` : `${a} ${b}`;
-}
-
 function getCtor(): SpeechRecognitionCtor | undefined {
+  if (typeof window === "undefined") return undefined;
+
   const w = window as unknown as {
     SpeechRecognition?: SpeechRecognitionCtor;
     webkitSpeechRecognition?: SpeechRecognitionCtor;
   };
+
   return w.SpeechRecognition ?? w.webkitSpeechRecognition;
 }
 
 export function isSpeechSupported(): boolean {
-  return typeof window !== "undefined" && Boolean(getCtor());
+  return Boolean(getCtor());
 }
 
 export function isSecureContextOk(): boolean {
   return typeof window !== "undefined" && window.isSecureContext;
 }
 
-/** لماذا انتهى التسجيل: بأمر المستخدم، أو من نفسه، أو أُلغي قبل أن يبدأ. */
 export interface RecorderDoneMeta {
-  /** انتهى بلا صوت مسموع. */
   silent: boolean;
-  /** توقّف المتعرّف من نفسه (صمت طويل، انتهاء الجلسة) لا بأمر المستخدم. */
   auto: boolean;
-  /** أُلغي قبل أن يبدأ الاستماع فعلًا. */
   cancelled: boolean;
 }
 
 export interface RecorderHandlers {
   onStart?: () => void;
-  /** النص المتراكم كله: النهائي ثم المؤقت. */
+  /** النص الكامل الحالي: النهائي + المؤقت. */
   onPartial?: (text: string) => void;
   onDone: (text: string, meta: RecorderDoneMeta) => void;
   onError: (code: string) => void;
 }
 
-/** ما يُحصى من المتعرّف، للوحة التشخيص. */
-export interface RecorderStats {
-  /** عدد نتائج المتعرّف التي وصلت. */
-  results: number;
-}
-
 export class RecitationRecorder {
   private recognition: SpeechRecognitionLike | null = null;
   private handlers: RecorderHandlers | null = null;
-  /** النص المتراكم كما دمجناه، وهو المصدر الوحيد للنتيجة. */
-  private heard = "";
-  private finished = false;
-  private cancelled = false;
+  private finalText = "";
+  private interimText = "";
+  private finished = true;
   private stopping = false;
-  private results = 0;
+  private generation = 0;
+  private started = false;
 
+  /** true أثناء انتظار بدء المتعرف أو أثناء التسجيل. */
   get active(): boolean {
-    return this.recognition !== null;
-  }
-
-  /** أرقام لوحة التشخيص. */
-  get stats(): RecorderStats {
-    return { results: this.results };
+    return !this.finished;
   }
 
   /**
-   * seed: نص سُمع في جلسة سابقة، نُكمل عليه بعد أن يتوقّف المتعرّف من نفسه
-   * في منتصف الآية. جلسة واحدة لكل ضغطة من القارئ: لا إعادة تشغيل تلقائية.
+   * seed: نص من جلسة سابقة نكمل عليه عند استئناف التسميع.
+   * يجب استدعاء start من تفاعل مباشر للمستخدم (ضغط زر) في المتصفح.
    */
   start(handlers: RecorderHandlers, seed = ""): void {
+    this.disposeRecognition();
+
+    const generation = ++this.generation;
     this.handlers = handlers;
-    this.heard = seed;
+    this.finalText = seed.trim();
+    this.interimText = "";
     this.finished = false;
-    this.cancelled = false;
     this.stopping = false;
-    this.results = 0;
+    this.started = false;
 
     const Ctor = getCtor();
     if (!Ctor) {
+      this.finished = true;
       handlers.onError("unsupported");
       return;
     }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      handlers.onError("insecure-or-unsupported");
-      return;
-    }
 
-    // نطلب إذن الميكروفون أولًا حتى تكون رسالة الخطأ واضحة ومحددة، ثم نُغلق
-    // المسارات فورًا: المتعرّف يفتح الميكروفون بنفسه، ولا نُبقي عليه قارئًا ثانيًا.
-    navigator.mediaDevices
-      .getUserMedia({ audio: true })
-      .then((stream) => {
-        stream.getTracks().forEach((track) => {
-          try {
-            track.stop();
-          } catch {
-            /* لا شيء */
-          }
-        });
-        if (!this.cancelled) this.begin(Ctor, handlers);
-      })
-      .catch((error: unknown) => {
-        if (this.cancelled) return;
-        this.finished = true;
-        const name = error instanceof Error ? error.name : "permission";
-        handlers.onError(name);
-      });
-  }
-
-  private begin(Ctor: SpeechRecognitionCtor, handlers: RecorderHandlers): void {
     let recognition: SpeechRecognitionLike;
+
     try {
       recognition = new Ctor();
     } catch {
@@ -280,59 +130,104 @@ export class RecitationRecorder {
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
 
-    recognition.onstart = () => handlers.onStart?.();
+    recognition.onstart = () => {
+      if (!this.isCurrent(generation, recognition)) return;
+      this.started = true;
+      handlers.onStart?.();
+    };
 
     recognition.onresult = (event) => {
-      // نص هذا الحدث كاملًا: نقرأ المصفوفة من أولها لا من resultIndex، فبعض
-      // الأجهزة تعطي resultIndex = 0 في كل حدث، والقراءة من منتصفها تُسقط ما
-      // قبله أو تُكرّره.
-      const parts: string[] = [];
+      if (!this.isCurrent(generation, recognition)) return;
+
+      // نبني الجزء المتغير من نتائج المتعرف من جديد؛ لا نضيف interim
+      // القديم فوق الجديد، لأن المتصفح قد يعيد صياغة النتيجة المؤقتة.
+      let nextInterim = "";
+      const finalParts: string[] = [];
+
       for (let i = 0; i < event.results.length; i++) {
-        parts.push(event.results[i][0]?.transcript ?? "");
+        const result = event.results[i];
+        const transcript = result?.[0]?.transcript?.trim() ?? "";
+        if (!transcript) continue;
+
+        if (result.isFinal) finalParts.push(transcript);
+        else nextInterim += (nextInterim ? " " : "") + transcript;
       }
-      const eventText = parts.join(" ");
 
-      // تراكمي أم مقطع جديد؟ يحدّده شكل النص لا نوع الجهاز.
-      this.heard = mergeHeardText(this.heard, eventText);
-      this.results += 1;
+      if (finalParts.length) {
+        this.finalText = [this.finalText, ...finalParts]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+      }
 
-      handlers.onPartial?.(this.heard);
+      this.interimText = nextInterim.trim();
+      handlers.onPartial?.(this.currentText());
     };
 
     recognition.onerror = (event) => {
+      if (!this.isCurrent(generation, recognition)) return;
+
       const code = event?.error || "unknown";
-      // "no-speech" و"aborted": المحرّك أنهى جلسته. نُنهي التسميع بما سُمع،
-      // ولا نُعيد التشغيل: الإعادات هي ما أسقط الكلمة الواحدة على أندرويد.
+
+      // هذه الحالات ينهي فيها المتصفح الجلسة عادةً؛ نرسل النص الذي وصلنا
+      // بدل إسقاطه، مع إبقاء سبب الانتهاء واضحًا.
       if (code === "no-speech" || code === "aborted") {
-        this.finish(handlers, true);
+        this.finish(generation, recognition, code === "no-speech");
         return;
       }
-      this.recognition = null;
+
       this.finished = true;
+      this.recognition = null;
+      this.interimText = "";
       handlers.onError(code);
     };
 
     recognition.onend = () => {
-      if (this.finished) return;
-      this.finish(handlers, false);
+      if (!this.isCurrent(generation, recognition)) return;
+      this.finish(generation, recognition, !this.currentText());
     };
 
     try {
+      // لا تضع await أو طلب إذن منفصلًا قبل هذا السطر.
       recognition.start();
     } catch {
-      this.recognition = null;
+      if (!this.isCurrent(generation, recognition)) return;
       this.finished = true;
+      this.recognition = null;
       handlers.onError("start-failed");
     }
   }
 
-  private finish(handlers: RecorderHandlers, silent: boolean): void {
-    if (this.finished) return;
+  private isCurrent(
+    generation: number,
+    recognition: SpeechRecognitionLike,
+  ): boolean {
+    return (
+      generation === this.generation &&
+      this.recognition === recognition &&
+      !this.finished
+    );
+  }
+
+  private currentText(): string {
+    return [this.finalText, this.interimText].filter(Boolean).join(" ").trim();
+  }
+
+  private finish(
+    generation: number,
+    recognition: SpeechRecognitionLike,
+    silent: boolean,
+  ): void {
+    if (!this.isCurrent(generation, recognition)) return;
+
+    const handlers = this.handlers;
+    const text = this.currentText();
+
     this.finished = true;
     this.recognition = null;
-    // قد ينتهي المتعرّف قبل أن يرسل نتيجة نهائية، فلا نضيّع ما سمعه.
-    const text = this.heard.trim();
-    handlers.onDone(text, {
+    this.interimText = "";
+
+    handlers?.onDone(text, {
       silent: silent || !text,
       auto: !this.stopping,
       cancelled: false,
@@ -340,73 +235,102 @@ export class RecitationRecorder {
   }
 
   /**
-   * يبدأ آية جديدة داخل نفس جلسة الاستماع بلا إعادة تشغيل الميكروفون:
-   * يمسح النص المتراكم ويبدأ من seed (بداية الآية التالية إن سُمعت).
+   * يبدأ نص آية جديدة مع استمرار نفس جلسة التعرف.
    */
   restartText(seed = ""): void {
-    this.heard = seed;
+    this.finalText = seed.trim();
+    this.interimText = "";
     this.stopping = false;
   }
 
   stop(): void {
+    if (this.finished) return;
+
     const recognition = this.recognition;
-    if (recognition) {
-      this.stopping = true;
-      try {
-        recognition.stop();
-      } catch {
-        /* لا شيء */
-      }
+
+    if (!recognition) {
+      this.cancelPendingStart();
       return;
     }
 
-    // ما زلنا ننتظر إذن الميكروفون: نلغي المحاولة بهدوء.
-    this.cancelled = true;
-    if (this.handlers && !this.finished) {
-      this.finished = true;
-      this.handlers.onDone("", { silent: true, auto: false, cancelled: true });
+    this.stopping = true;
+
+    try {
+      recognition.stop();
+    } catch {
+      // onend قد يكون وصل بالفعل؛ لا نرسل onDone مرتين.
+      if (this.isCurrent(this.generation, recognition)) {
+        this.finish(this.generation, recognition, !this.currentText());
+      }
     }
   }
 
-  dispose(): void {
-    this.cancelled = true;
+  private cancelPendingStart(): void {
+    if (this.finished) return;
+
     this.finished = true;
-    if (this.recognition) {
+    this.generation++;
+    this.handlers?.onDone("", {
+      silent: true,
+      auto: false,
+      cancelled: true,
+    });
+  }
+
+  private disposeRecognition(): void {
+    const old = this.recognition;
+    this.generation++;
+
+    if (old) {
+      old.onstart = null;
+      old.onresult = null;
+      old.onerror = null;
+      old.onend = null;
+
       try {
-        this.recognition.abort();
+        old.abort();
       } catch {
-        /* لا شيء */
+        // تجاهل أخطاء الإلغاء.
       }
-      this.recognition = null;
     }
+
+    this.recognition = null;
+    this.finished = true;
+  }
+
+  dispose(): void {
+    this.disposeRecognition();
+    this.finished = true;
+    this.handlers = null;
+    this.interimText = "";
   }
 }
 
 export function micErrorMessage(code: string): string {
   switch (code) {
     case "unsupported":
-      return "متصفحك لا يدعم التعرّف على الكلام. استخدم Chrome أو Edge على الكمبيوتر أو أندرويد، أو Safari على iOS 14.5 فأحدث.";
+      return "متصفحك لا يدعم التعرّف على الكلام. جرّب Chrome أو Edge على الكمبيوتر أو أندرويد، أو Safari على iOS بإصدار حديث.";
     case "insecure-or-unsupported":
-      return "الصفحة لا تستطيع الوصول للميكروفون في هذه البيئة. افتح الموقع عبر https أو localhost وليس كملف محلي.";
+      return "افتح الموقع عبر HTTPS أو localhost، وليس كملف محلي.";
     case "NotAllowedError":
     case "PermissionDeniedError":
     case "not-allowed":
     case "service-not-allowed":
-      return "لم يُسمح بالوصول إلى الميكروفون. اضغط على أيقونة القفل بجانب العنوان ثم الميكروفون ثم السماح، وأعد المحاولة.";
+      return "لم يُسمح بالوصول إلى الميكروفون. افتح إعدادات الموقع من أيقونة القفل، واسمح باستخدام الميكروفون ثم أعد المحاولة.";
     case "NotFoundError":
     case "DevicesNotFoundError":
     case "audio-capture":
       return "لم يتم العثور على ميكروفون متصل بالجهاز.";
     case "NotReadableError":
     case "TrackStartError":
-      return "الميكروفون مشغول بتطبيق آخر. أغلق التطبيق الذي يستخدمه وأعد المحاولة.";
+      return "الميكروفون مشغول بتطبيق آخر. أغلق التطبيق الذي يستخدمه ثم أعد المحاولة.";
     case "network":
-      return "تعذّر الوصول إلى خدمة التعرّف على الكلام (تحتاج إنترنت، وقد تحجبها بعض الشبكات). تحقق من الاتصال وأعد المحاولة.";
+      return "تعذّر الوصول إلى خدمة التعرّف على الكلام. تحقق من الإنترنت؛ بعض المتصفحات تحتاج اتصالًا بالخدمة حتى أثناء التسجيل.";
     case "language-not-supported":
-      return "المتصفح لا يدعم التعرّف على العربية (ar-SA).";
+      return "المتصفح لا يدعم التعرّف على العربية في هذه البيئة.";
     case "start-failed":
-      return "تعذّر بدء التسجيل. أعد تحميل الصفحة وحاول مرة أخرى.";
+      return "تعذّر بدء التسجيل. تأكد من إذن الميكروفون ثم أعد المحاولة.";
     default:
-      return `تعذّر التسجيل (${code}). تحقق من الميكروفون والاتصال ثم أعد المحاولة.`;
+      return `تعذّر التسجيل (${code}). تحقق من الميكروفون والاتصال ثم حاول مرة أخرى.`;
   }
 }
