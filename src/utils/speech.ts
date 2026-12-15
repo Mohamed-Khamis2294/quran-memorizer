@@ -90,153 +90,10 @@ export interface RecorderHandlers {
   onError: (code: string) => void;
 }
 
-/** ما يُقاس عن الصوت نفسه، لا عن نصّ المتعرّف. */
+/** ما يُحصى من المتعرّف، للوحة التشخيص. */
 export interface RecorderStats {
   /** عدد نتائج المتعرّف التي وصلت. */
   results: number;
-  /** الزمن الذي سُمع فيه صوت فعلًا (مللي ثانية). */
-  voicedMs: number;
-  /** هل مقياس الصوت صالح؟ إن لم يكن يُلغى تقييد الكشف بالصوت ويعمل التطبيق كما كان. */
-  gateUsable: boolean;
-}
-
-/*
- * مقياس الصوت: يقرأ من نفس بثّ الميكروفون الذي فُتح للإذن، ويجمع الزمن الذي
- * كان فيه صوت مسموع فعلًا. المتعرّف على الكلام قد يعيد آية كاملة بعد كلمة
- * واحدة (نصوص محفوظة)، ولا شيء في واجهته يدلّ على ذلك؛ أمّا الميكروفون فيقول
- * هل القارئ يتكلّم الآن أم لا.
- *
- * المقياس لا يلمس طريقة تشغيل المتعرّف، ولا يغيّر صوتًا مسموعًا (مخرج بمكسب صفر).
- * وإن لم يُعطِ قراءة صالحة يُطفأ التقييد وحده.
- */
-const VOICE_SAMPLE_MS = 50;
-const VOICE_HANGOVER_MS = 250;
-const VOICE_MIN_RMS = 0.012;
-const VOICE_NOISE_RATIO = 2.5;
-/** إن لم يظهر أي إشارة خلال هذه المدة فالمقياس لا يعمل على هذا الجهاز. */
-const VOICE_PROBE_MS = 1500;
-
-class VoiceMeter {
-  private readonly stream: MediaStream;
-  private context: AudioContext | null = null;
-  private source: MediaStreamAudioSourceNode | null = null;
-  private analyser: AnalyserNode | null = null;
-  private sink: GainNode | null = null;
-  private buffer: Float32Array | null = null;
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private startedAt = 0;
-  private noise = 0.004;
-  private speechUntil = 0;
-  private voiced = 0;
-  private sawSignal = false;
-  private dead = false;
-
-  constructor(stream: MediaStream) {
-    this.stream = stream;
-  }
-
-  get voicedMs(): number {
-    return this.voiced;
-  }
-
-  get usable(): boolean {
-    return this.sawSignal && !this.dead;
-  }
-
-  start(): void {
-    try {
-      const w = window as unknown as {
-        AudioContext?: typeof AudioContext;
-        webkitAudioContext?: typeof AudioContext;
-      };
-      const Ctx = w.AudioContext ?? w.webkitAudioContext;
-      if (!Ctx || !this.stream.getAudioTracks().length) {
-        this.dead = true;
-        return;
-      }
-
-      const context = new Ctx();
-      this.context = context;
-      if (context.state === "suspended") void context.resume().catch(() => {});
-
-      const source = context.createMediaStreamSource(this.stream);
-      const analyser = context.createAnalyser();
-      analyser.fftSize = 1024;
-      // مخرج بمكسب صفر: يُبقي الرسم الصوتي يعمل بلا أي صدى للسمّاعة.
-      const sink = context.createGain();
-      sink.gain.value = 0;
-      source.connect(analyser);
-      analyser.connect(sink);
-      sink.connect(context.destination);
-
-      this.source = source;
-      this.analyser = analyser;
-      this.sink = sink;
-      this.buffer = new Float32Array(analyser.fftSize);
-      this.startedAt = Date.now();
-      this.timer = setInterval(() => this.tick(), VOICE_SAMPLE_MS);
-    } catch {
-      this.dead = true;
-      this.stop();
-    }
-  }
-
-  private tick(): void {
-    const analyser = this.analyser;
-    const buffer = this.buffer;
-    if (!analyser || !buffer) return;
-
-    try {
-      analyser.getFloatTimeDomainData(buffer);
-    } catch {
-      this.dead = true;
-      return;
-    }
-
-    let sum = 0;
-    let peak = 0;
-    for (let i = 0; i < buffer.length; i += 1) {
-      const value = buffer[i];
-      sum += value * value;
-      const magnitude = Math.abs(value);
-      if (magnitude > peak) peak = magnitude;
-    }
-    const rms = Math.sqrt(sum / buffer.length);
-    if (peak > 1e-6) this.sawSignal = true;
-
-    const now = Date.now();
-
-    // أرضية الضجيج تهبط بسرعة وترتفع ببطء، فيتبع المحيط بلا أن يبتلع الكلام.
-    if (rms < this.noise) this.noise = this.noise * 0.8 + rms * 0.2;
-    else this.noise = this.noise * 0.995 + rms * 0.005;
-
-    const threshold = Math.max(VOICE_MIN_RMS, this.noise * VOICE_NOISE_RATIO);
-    if (rms > threshold) this.speechUntil = now + VOICE_HANGOVER_MS;
-    if (now <= this.speechUntil) this.voiced += VOICE_SAMPLE_MS;
-
-    if (!this.sawSignal && now - this.startedAt > VOICE_PROBE_MS) this.dead = true;
-  }
-
-  stop(): void {
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    try {
-      this.source?.disconnect();
-      this.analyser?.disconnect();
-      this.sink?.disconnect();
-    } catch {
-      /* لا شيء */
-    }
-    this.source = null;
-    this.analyser = null;
-    this.sink = null;
-    this.buffer = null;
-    const context = this.context;
-    this.context = null;
-    if (context && context.state !== "closed") void context.close().catch(() => {});
-  }
 }
 
 export class RecitationRecorder {
@@ -253,26 +110,15 @@ export class RecitationRecorder {
   /** طول النص عند آخر إعادة تشغيل، فلا يُصفَّر العدّاد إلا بنص جديد. */
   private heardMark = 0;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
-  private stream: MediaStream | null = null;
-  private meter: VoiceMeter | null = null;
   private results = 0;
-  /** لقطة أرقام المقياس قبل إغلاق الميكروفون، فتبقى بعد نهاية الجلسة. */
-  private finalStats: RecorderStats | null = null;
 
   get active(): boolean {
     return this.recognition !== null;
   }
 
-  /** ما قاسه مقياس الصوت حتى الآن (أو حتى نهاية الجلسة بعد إغلاقه). */
+  /** أرقام لوحة التشخيص. */
   get stats(): RecorderStats {
-    if (this.meter) {
-      return {
-        results: this.results,
-        voicedMs: this.meter.voicedMs,
-        gateUsable: this.meter.usable,
-      };
-    }
-    return this.finalStats ?? { results: this.results, voicedMs: 0, gateUsable: false };
+    return { results: this.results };
   }
 
   /**
@@ -289,7 +135,6 @@ export class RecitationRecorder {
     this.autoRestarts = 0;
     this.heardMark = seed.length;
     this.results = 0;
-    this.finalStats = null;
     this.clearRestart();
 
     const Ctor = getCtor();
@@ -304,29 +149,19 @@ export class RecitationRecorder {
 
     this.Ctor = Ctor;
 
-    // نطلب إذن الميكروفون أولًا حتى تكون رسالة الخطأ واضحة ومحددة، ونُبقي
-    // البث مفتوحًا لمقياس الصوت (لا لتشغيل المتعرّف: هو يفتح الميكروفون بنفسه
-    // كما كان دائمًا).
+    // نطلب إذن الميكروفون أولًا حتى تكون رسالة الخطأ واضحة ومحددة، ثم نُغلق
+    // المسارات فورًا: المتعرّف يفتح الميكروفون بنفسه، ولا نُبقي عليه قارئًا ثانيًا.
     navigator.mediaDevices
       .getUserMedia({ audio: true })
       .then((stream) => {
-        if (this.cancelled) {
-          stream.getTracks().forEach((track) => {
-            try {
-              track.stop();
-            } catch {
-              /* لا شيء */
-            }
-          });
-          return;
-        }
-
-        this.stream = stream;
-        const meter = new VoiceMeter(stream);
-        meter.start();
-        this.meter = meter;
-
-        this.begin(Ctor, handlers);
+        stream.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch {
+            /* لا شيء */
+          }
+        });
+        if (!this.cancelled) this.begin(Ctor, handlers);
       })
       .catch((error: unknown) => {
         if (this.cancelled) return;
@@ -334,29 +169,6 @@ export class RecitationRecorder {
         const name = error instanceof Error ? error.name : "permission";
         handlers.onError(name);
       });
-  }
-
-  /** يُغلق الميكروفون ومقياس الصوت عند نهاية الجلسة فعلًا. */
-  private release(): void {
-    if (this.meter) {
-      // نأخذ الأرقام قبل الإغلاق، فنتيجة الجلسة تحتاجها بعد إطفاء الميكروفون.
-      this.finalStats = {
-        results: this.results,
-        voicedMs: this.meter.voicedMs,
-        gateUsable: this.meter.usable,
-      };
-      this.meter.stop();
-      this.meter = null;
-    }
-    const stream = this.stream;
-    this.stream = null;
-    stream?.getTracks().forEach((track) => {
-      try {
-        track.stop();
-      } catch {
-        /* لا شيء */
-      }
-    });
   }
 
   private begin(Ctor: SpeechRecognitionCtor, handlers: RecorderHandlers): void {
@@ -413,7 +225,6 @@ export class RecitationRecorder {
       this.recognition = null;
       this.finished = true;
       this.clearRestart();
-      this.release();
       handlers.onError(code);
     };
 
@@ -486,7 +297,6 @@ export class RecitationRecorder {
     this.finished = true;
     this.clearRestart();
     this.recognition = null;
-    this.release();
     // قد ينتهي المتعرّف قبل أن يرسل نتيجة نهائية، فلا نضيّع ما سمعه.
     const text = this.finalText.trim() || this.lastHeard.trim();
     handlers.onDone(text, {
@@ -529,7 +339,6 @@ export class RecitationRecorder {
 
     // ما زلنا ننتظر إذن الميكروفون: نلغي المحاولة بهدوء.
     this.cancelled = true;
-    this.release();
     if (this.handlers && !this.finished) {
       this.finished = true;
       this.handlers.onDone("", { silent: true, auto: false, cancelled: true });
@@ -548,7 +357,6 @@ export class RecitationRecorder {
       }
       this.recognition = null;
     }
-    this.release();
   }
 }
 

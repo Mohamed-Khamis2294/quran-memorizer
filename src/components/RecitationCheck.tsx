@@ -42,14 +42,12 @@ const BUILD_TAG = buildTag();
  * النص الذي سُمِع وأرقام التشخيص تحته.
  *
  * الأرقام هنا ليست للقارئ في تلاوته، بل لتقرير يصل إلينا إن تكرّر الخطأ: أي
- * بناء يُشتغل عليه، وكم نتيجة أعاد المتعرّف، وكم كلمة في نصّه، وكم ثانية صوت
- * حقيقية سُمعت. من غيرها يبقى أي تقرير «الكلمات تظهر» تخمينًا.
+ * بناء يُشتغل عليه، وكم نتيجة أعاد المتعرّف، وكم كلمة في نصّه. من غيرها يبقى
+ * أي تقرير «الكلمات تظهر» تخمينًا.
  */
 const RecitationLog = ({ session }: { session: RecitationSession }) => {
   const { stats } = session;
   if (!session.transcript && stats.results === 0) return null;
-
-  const voiced = (stats.voicedMs / 1000).toFixed(1);
 
   return (
     <details className="text-right text-xs text-stone-500 dark:text-stone-400">
@@ -61,8 +59,7 @@ const RecitationLog = ({ session }: { session: RecitationSession }) => {
       )}
       <p className="mt-1 leading-5 text-[11px] text-stone-500 dark:text-stone-400">
         بناء {BUILD_TAG} · نتائج {toArabicDigits(stats.results)} · كلمات النص{" "}
-        {toArabicDigits(stats.transcriptWords)} · صوت {toArabicDigits(voiced)} ث · تقييد
-        بالصوت: {stats.gateOn ? "يعمل" : "متوقف"}
+        {toArabicDigits(stats.transcriptWords)}
       </p>
     </details>
   );
