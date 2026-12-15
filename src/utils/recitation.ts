@@ -8,7 +8,7 @@
  * أثناء التسميع عن الملخص.
  *
  * تصنيف الخطأ:
- *   ok       الكلمة كما هي
+ *   ok       الكلمة كما هي بعد التطبيع الإملائي
  *   close    قريبة (حرف أو حرفان)
  *   tashkeel الحروف صحيحة والتشكيل مختلف (أخف من الخطأ)
  *   bad      كلمة أخرى
@@ -33,7 +33,10 @@ export type WordStatus = "ok" | "close" | "tashkeel" | "bad" | "missing";
 
 export interface ExpectedWord {
   raw: string;
+  /** التطبيع الإملائي: بلا تشكيل ولا تطويل، مع توحيد صور الحروف. */
   norm: string;
+  /** مفتاح المقارنة: التطبيع + توحيد أداة التعريف (انظر matchKey). */
+  key: string;
 }
 
 export interface WordResult {
@@ -84,6 +87,60 @@ function unifyLetters(input: string): string {
     .replace(/\u0624/g, "\u0648")
     .replace(/\u0629/g, "\u0647")
     .replace(/\u0621/g, "");
+}
+
+/**
+ * الحروف الشمسية: تُدغم لام «ال» فيها نطقًا، وقد يكتبها المتعرّف مدغمة
+ * («اشمس» بدل «الشمس») أو مضاعفة الحرف («اششمس»).
+ */
+const SUN_LETTERS = "تثدذرزسشصضطظلن";
+
+/** حروف تأتي قبل أداة التعريف: «والشمس»، «فالشمس»، «بالشمس»… */
+const ARTICLE_LEADS = "وفبلك";
+
+/**
+ * مفتاح المقارنة: التطبيع الإملائي ثم توحيد أداة التعريف.
+ *
+ * الغرض أن تُقارن الكلمة بما نطقه القارئ لا برسم المصحف وحده: «الشمس» و«شمس»
+ * و«اشمس» و«اششمس» و«والشمس» و«واشمس» مفتاح واحد، فلا تُلوَّن كلمة صحيحة
+ * خطأً بسبب الرسم وحده.
+ *
+ * التوحيد يُطبَّق على الطرفين بالتساوي، فلا يخلق مطابقة إلا بين صورتين للكلمة
+ * نفسها. الحمايات (طول الكلمة) تمنع أن تُقشَّر كلمة قصيرة مثل «الله» أو «لله»
+ * إلى ما ليس كلمتها.
+ */
+export function matchKey(raw: string): string {
+  const norm = normalizeArabic(raw);
+  if (!norm) return norm;
+
+  let key = norm;
+  const articleAt =
+    key.startsWith("ال") ? 0 : key.startsWith("ال", 1) && ARTICLE_LEADS.includes(key.charAt(0)) ? 1 : -1;
+
+  if (articleAt >= 0 && key.length - articleAt >= 5) {
+    // أداة تعريف مكتوبة كاملة: «الشمس» / «والشمس» → «شمس» / «وشمس».
+    key = key.slice(0, articleAt) + key.slice(articleAt + 2);
+  } else {
+    // صورة مدغمة: حُذفت اللام وكُتب الحرف الشمسي وحده: «اشمس» / «واشمس».
+    const alefAt = key.charAt(0) === "ا" ? 0 : key.charAt(1) === "ا" ? 1 : -1;
+    if (
+      alefAt >= 0 &&
+      key.length - alefAt >= 4 &&
+      SUN_LETTERS.includes(key.charAt(alefAt + 1))
+    ) {
+      key = key.slice(0, alefAt) + key.slice(alefAt + 1);
+    }
+  }
+
+  // إدغام كتبه المتعرّف بحرف مضاعف: «اششمس» / «وششمس».
+  for (const at of [0, 1]) {
+    if (key.length >= at + 4 && key.charAt(at) === key.charAt(at + 1)) {
+      key = key.slice(0, at) + key.slice(at + 1);
+      break;
+    }
+  }
+
+  return key;
 }
 
 const VOWELS: Record<string, string> = {
@@ -139,6 +196,8 @@ export function isMarkOnly(rawToken: string): boolean {
 /** تنظيف المسافات الرقيقة والرموز التي يجب أن تُعامل كمسافة. */
 function cleanAyahText(text: string): string {
   return String(text || "")
+    // «ﷲ» (U+FDF2) قد تخرج من المتعرّف رمزًا واحدًا بدل الكلمة.
+    .replace(/\uFDF2/g, "الله")
     .replace(/[\u200A-\u200F\u202F\u205F\u2060\uFEFF]/g, "")
     .replace(/[\u06DD\u06DE\uFD3E\uFD3F]/g, " ");
 }
@@ -151,7 +210,11 @@ export function tokenizeAyah(text: string): string[] {
 
 /** كلمات الآية المتوقعة (خام + مطبّع)، تُبنى مرة واحدة لكل آية. */
 export function buildExpectedWords(text: string): ExpectedWord[] {
-  return tokenizeAyah(text).map((raw) => ({ raw, norm: normalizeArabic(raw) }));
+  return tokenizeAyah(text).map((raw) => ({
+    raw,
+    norm: normalizeArabic(raw),
+    key: matchKey(raw),
+  }));
 }
 
 /**
@@ -240,7 +303,7 @@ function deleteCost(index: number): number {
 }
 
 function pairCost(expected: ExpectedWord, heard: ExpectedWord, index: number): number {
-  return (expected.norm === heard.norm ? MATCH_BASE : SUB_BASE) + index;
+  return (expected.key === heard.key ? MATCH_BASE : SUB_BASE) + index;
 }
 
 function alignWords(expected: ExpectedWord[], heard: ExpectedWord[]): AlignOp[] {
@@ -269,7 +332,7 @@ function alignWords(expected: ExpectedWord[], heard: ExpectedWord[]): AlignOp[] 
     if (i > 0 && j > 0) {
       const pair = pairCost(expected[i - 1], heard[j - 1], i - 1);
       if (d[i][j] === d[i - 1][j - 1] + pair) {
-        const exact = expected[i - 1].norm === heard[j - 1].norm;
+        const exact = expected[i - 1].key === heard[j - 1].key;
         ops.push({ type: exact ? "ok" : "sub", exp: i - 1, heard: j - 1 });
         i--;
         j--;
@@ -355,7 +418,7 @@ function alignTail(
         prefixHeard = lastOkHeard;
       }
     } else if (op.type === "sub") {
-      const sim = similarity(expected[op.exp].norm, heard[op.heard].norm);
+      const sim = similarity(expected[op.exp].key, heard[op.heard].key);
       const abs = expBase + op.exp;
       words[abs] = {
         raw: expected[op.exp].raw,
@@ -366,10 +429,9 @@ function alignTail(
       furthest = abs;
       furthestHeard = heardBase + op.heard + 1;
       lastExpected = abs;
-      if (prefixOpen) {
-        prefixWords = abs + 1;
-        prefixHeard = furthestHeard;
-      }
+      // كلمة لم تطابق تُغلق المقطع المتصل أيضًا: لا نُثبّت ما بعدها كأنه
+      // تسميع مؤكَّد، فالمؤشّر لا يتقدّم إلا على ما طابق.
+      prefixOpen = false;
     } else if (op.type === "missing") {
       lastExpected = expBase + op.exp;
       // أول فجوة تُغلق المقطع المتصل: ما بعدها لا يُثبَّت حتى تُملأ.
@@ -394,13 +456,13 @@ function alignTail(
     if (!current || current.status === "ok") continue;
 
     const next = heard[op.heard + 1];
-    if (next && heard[op.heard].norm + next.norm === exp.norm) {
+    if (next && heard[op.heard].key + next.key === exp.key) {
       current.status = "close";
       continue;
     }
 
     const after = expected[op.exp + 1];
-    if (after && heard[op.heard].norm === exp.norm + after.norm) {
+    if (after && heard[op.heard].key === exp.key + after.key) {
       current.status = "close";
       const second = words[expBase + op.exp + 1];
       if (second && second.status !== "ok") second.status = "close";
@@ -458,38 +520,43 @@ export interface LiveReveal {
 }
 
 /**
- * أقصى عدد كلمات ناقصة نقبلها داخل المدى المكشوف قبل أن نتوقف عن التقدّم.
+ * هل طابقت الكلمةُ ما قيل، بعد التطبيع؟
  *
- * الغرض: كلمة واحدة يضعها المتعرّف قرب آخر الآية (اسم جليل أو حرف جرّ متكرر)
- * كانت تكفي لجعل حدّ الكشف يقفز إلى نهاية الآية، فتظهر كلمات لم تُقل بعد.
- * بحدّ صغير كهذا يبقى التقدّم ملازمًا لما سُمع فعلًا، ولا يمنع فجوةً أو فجوتين
- * سبّبهما المتعرّف من إكمال الكشف.
+ * هذه وحدها تعني «قالها القارئ». الكلمة القريبة (close) أو الخاطئة (bad) أو
+ * الناقصة (missing) لم تطابق بعد، فلا يجوز أن يتقدّم بها المؤشّر: المتعرّف قد
+ * يكتب الكلمة بصورة أخرى أو يسمع غيرها، والقارئ لم يقلها بعد في نظر التطبيق.
+ * التشكيل المختلف (tashkeel) مطابقةٌ في الحروف، فيُعدّ مطابقةً.
  */
-export const MAX_GAP_AHEAD = 3;
+export function isMatched(word: WordResult | undefined): boolean {
+  if (!word) return false;
+  return word.status === "ok" || word.status === "tashkeel";
+}
 
 /**
- * حدّ الكشف من الحالات: نمشي على الكلمات بالترتيب، ونتقدّم فقط إذا كانت
- * الفجوة قبل الكلمة الموضوعة صغيرة، ونتوقف عند أول فجوة كبيرة.
+ * حدّ الكشف: أبعد كلمة يجوز كشفها الآن.
+ *
+ * لا يتقدّم المؤشّر إلا على كلمة طابقت. أول كلمة لم تطابق توقفه، وما بعدها يبقى
+ * مخفيًّا مهما وضعه المتعرّف، حتى يقولها القارئ صحيحة أو يتخطّاها بنفسه بزرّ
+ * «أظهر الكلمة» — فالتخطّي فعل متعمَّد منه، لا أثر جانبي من المتعرّف.
+ *
+ * skipped: عدد الكلمات التي كشفها القارئ بيده، فتُعدّ متجاوَزة.
  */
-export function revealBoundary(words: WordResult[], total: number): number {
+export function revealBoundary(words: WordResult[], total: number, skipped = 0): number {
   let boundary = 0;
 
   for (let i = 0; i < total; i++) {
-    const word = words[i];
-    if (!word || word.status === "missing") continue;
-    if (i - boundary > MAX_GAP_AHEAD) break;
+    if (!isMatched(words[i]) && i >= skipped) break;
     boundary = i + 1;
   }
 
   return boundary;
 }
 
-/** عدد الكلمات التي وضعها المتعرّف في مواضعها (غير الناقصة). */
+/** عدد الكلمات المطابقة حتى حدّ معيّن (لا يُحصى ما بعد أول كلمة لم تطابق). */
 export function countPlaced(words: WordResult[], total: number): number {
   let placed = 0;
   for (let i = 0; i < total; i++) {
-    const word = words[i];
-    if (word && word.status !== "missing") placed += 1;
+    if (isMatched(words[i])) placed += 1;
   }
   return placed;
 }
@@ -570,7 +637,7 @@ export class LiveAligner {
     this.committedWords = [];
   }
 
-  update(heardText: string): LiveReveal {
+  update(heardText: string, skipped = 0): LiveReveal {
     const heard = buildExpectedWords(heardText);
 
     // المتعرّف قد يعيد كتابة ما سبق أن اعتمدنا. إن تغيّر شيء منه نبدأ من جديد.
@@ -621,10 +688,10 @@ export class LiveAligner {
       }
     }
 
-    // حدّ الكشف يتقدّم مع ما وُضع بالترتيب من أول الآية، لا مع أبعد كلمة
+    // حدّ الكشف يتقدّم مع ما طابق بالترتيب من أول الآية، لا مع أبعد كلمة
     // وُضعت في أي موضع منها. وإلا كشفت كلمة واحدة قرب النهاية بقية الآية.
-    const revealed = revealBoundary(words, this.total);
-    const placed = countPlaced(words, this.total);
+    const revealed = revealBoundary(words, this.total, skipped);
+    const placed = countPlaced(words, revealed);
 
     return {
       words,
@@ -652,3 +719,10 @@ export function firstWords(text: string, count: number): string {
  * واجهته يدلّ على ذلك. السقف يمنع أن تُرسم الآية كلها في إطار واحد.
  */
 export const MAX_NEW_WORDS_PER_RESULT = 4;
+
+/**
+ * وسم إصدار منطق التسميع، يُعرض في لوحة «النص الذي سُمِع» تحت بصمة البناء.
+ * البصمة تقول أي ملف حُمّل، وهذا الوسم يقول أي منطق يعمل: v4 = لا تقدّم بلا
+ * مطابقة + تطبيع أداة التعريف + سقف زمني.
+ */
+export const RECITATION_RELEASE = "v4";

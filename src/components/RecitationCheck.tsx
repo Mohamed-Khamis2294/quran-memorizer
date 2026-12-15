@@ -1,5 +1,5 @@
 import { Info, Loader2, Mic, RotateCcw, X } from "lucide-react";
-import { toArabicDigits, type WordStatus } from "../utils/recitation";
+import { RECITATION_RELEASE, toArabicDigits, type WordStatus } from "../utils/recitation";
 import { mistakeLabel, type MistakeEntry } from "../utils/sessionLog";
 import type { RecitationSession } from "../hooks/useRecitationSession";
 
@@ -58,8 +58,8 @@ const RecitationLog = ({ session }: { session: RecitationSession }) => {
         </p>
       )}
       <p className="mt-1 leading-5 text-[11px] text-stone-500 dark:text-stone-400">
-        بناء {BUILD_TAG} · نتائج {toArabicDigits(stats.results)} · كلمات النص{" "}
-        {toArabicDigits(stats.transcriptWords)}
+        بناء {BUILD_TAG} · إصدار {RECITATION_RELEASE} · نتائج {toArabicDigits(stats.results)} ·
+        كلمات النص {toArabicDigits(stats.transcriptWords)}
       </p>
     </details>
   );

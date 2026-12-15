@@ -5,10 +5,12 @@ import {
   firstHiddenIndex,
   firstWords,
   buildExpectedWords,
+  revealBoundary,
   MAX_NEW_WORDS_PER_RESULT,
   type RecitationResult,
   type WordResult,
 } from "../utils/recitation";
+import { PACE_TICK_MS, RevealPacer } from "../utils/pacing";
 import {
   RecitationRecorder,
   isSecureContextOk,
@@ -47,6 +49,17 @@ export interface RecitationStats {
 }
 
 const EMPTY_STATS: RecitationStats = { results: 0, transcriptWords: 0 };
+
+/**
+ * ساعة الحائط: زمن رتيب يُقاس من لحظة الضغط على «سمّع»، لا علاقة له بتوقيت
+ * المتعرّف ولا بعدد نتائجه.
+ */
+function nowMs(): number {
+  if (typeof performance !== "undefined" && typeof performance.now === "function") {
+    return performance.now();
+  }
+  return Date.now();
+}
 
 export interface RecitationSession {
   /** حالة كل كلمة كما وصلت المحاذاة الآن (أو كما انتهت في النتيجة). */
@@ -133,8 +146,16 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
    * وهذا يقول ما جاز كشفه منه، بعد تقييده بالصوت الذي سُمع فعلًا.
    */
   const displayRef = useRef(0);
-  /** حدّ الكشف الذي تسمح به المحاذاة وحدها. */
+  /** حدّ الكشف الذي تسمح به المحاذاة وحدها: آخر كلمة طابقت. */
   const boundaryRef = useRef(0);
+  /** منظّم الكشف الزمني: ٣ كلمات في الثانية من زمن الاستماع. */
+  const pacerRef = useRef(new RevealPacer());
+  /** مؤقّت يُطلق الكلمات المطابقة بمرور الوقت ولو لم تصل نتيجة جديدة. */
+  const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  /** الكلمات التي كشفها القارئ بيده («أظهر الكلمة») فتُعدّ متجاوَزة. */
+  const skippedRef = useRef(0);
+  /** آخر حالات الكلمات، لإعادة حساب الحدّ عند التخطّي بلا كلام جديد. */
+  const wordsRef = useRef<WordResult[]>([]);
   const supported = isSpeechSupported();
   const secure = isSecureContextOk();
 
@@ -162,27 +183,85 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
     [total],
   );
 
-  /** تصفير عرض الآية الحالية: كشف مخفي بالكامل (أو من بداية مُمرَّرة). */
-  const resetAyahState = useCallback((seed = "") => {
-    alignerRef.current.reset();
-    const initial = alignerRef.current.update(seed);
-    setWords(initial.words);
-    displayRef.current = initial.revealed;
-    boundaryRef.current = initial.revealed;
-    setLiveRevealed(initial.revealed);
-    setPlaced(initial.placed);
-    setManualRevealed(0);
-    setResult(null);
-    setResultKey(null);
-    setTranscript(seed);
-    setLive("");
-    setError(null);
-    setNotice(null);
-    setPeeks(0);
-    setPeekOn(false);
-    setFullOn(false);
-    setStats(EMPTY_STATS);
+  /**
+   * يكشف ما تسمح به المطابقة والساعة معًا.
+   * maxNew يقيّد الزيادة في الإطار الواحد، فلا تقفز الآية دفعةً واحدة.
+   */
+  const applyPaced = useCallback(
+    (maxNew = Number.POSITIVE_INFINITY) => {
+      const allowed = pacerRef.current.allowed(boundaryRef.current, nowMs());
+      applyReveal(Math.min(allowed, displayRef.current + maxNew));
+    },
+    [applyReveal],
+  );
+
+  const clearPaceTicker = useCallback(() => {
+    if (tickRef.current !== null) {
+      clearInterval(tickRef.current);
+      tickRef.current = null;
+    }
   }, []);
+
+  /** يبدأ عدّ الزمن من لحظة الضغط على «سمّع» (أو «متابعة التسميع»). */
+  const startPacing = useCallback(() => {
+    clearPaceTicker();
+    pacerRef.current.start(nowMs(), displayRef.current);
+    tickRef.current = setInterval(() => {
+      if (!pacerRef.current.active) return;
+      applyPaced();
+    }, PACE_TICK_MS);
+  }, [applyPaced, clearPaceTicker]);
+
+  /**
+   * يوقف عدّ الزمن. flush: بعد «أوقف» نكشف ما طابق فعلًا ولم تلحقه الساعة،
+   * فالاستماع انتهى ولم يبقَ ما يبرّر حجزه.
+   */
+  const stopPacing = useCallback(
+    (flush: boolean) => {
+      clearPaceTicker();
+      pacerRef.current.stop();
+      if (flush) applyReveal(boundaryRef.current);
+    },
+    [applyReveal, clearPaceTicker],
+  );
+
+  /** تخطّي كلمة بيد القارئ: يفتح المؤشّر لما بعدها بلا انتظار مطابقة. */
+  const markSkipped = useCallback(
+    (upTo: number) => {
+      skippedRef.current = Math.max(skippedRef.current, upTo);
+      boundaryRef.current = revealBoundary(wordsRef.current, total, skippedRef.current);
+      applyPaced();
+    },
+    [applyPaced, total],
+  );
+
+  /** تصفير عرض الآية الحالية: كشف مخفي بالكامل (أو من بداية مُمرَّرة). */
+  const resetAyahState = useCallback(
+    (seed = "") => {
+      stopPacing(false);
+      alignerRef.current.reset();
+      const initial = alignerRef.current.update(seed);
+      setWords(initial.words);
+      wordsRef.current = initial.words;
+      displayRef.current = initial.revealed;
+      boundaryRef.current = initial.revealed;
+      skippedRef.current = 0;
+      setLiveRevealed(initial.revealed);
+      setPlaced(initial.placed);
+      setManualRevealed(0);
+      setResult(null);
+      setResultKey(null);
+      setTranscript(seed);
+      setLive("");
+      setError(null);
+      setNotice(null);
+      setPeeks(0);
+      setPeekOn(false);
+      setFullOn(false);
+      setStats(EMPTY_STATS);
+    },
+    [stopPacing],
+  );
 
   const begin = useCallback((seed: string) => {
     recorderRef.current?.dispose();
@@ -202,10 +281,14 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
       },
       seed,
     );
-  }, []);
+
+    // العدّ الزمني يبدأ من الضغط، لا من أول نتيجة يعيدها المتعرّف.
+    startPacing();
+  }, [startPacing]);
   beginRef.current = begin;
 
   const handleDone = useCallback((heard: string, meta: RecorderDoneMeta) => {
+    stopPacing(false);
     const recorder = recorderRef.current;
     const measured = recorder?.stats ?? { results: 0 };
     recorderRef.current = null;
@@ -263,7 +346,7 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
     setNotice(null);
     setError(null);
     setPhase("result");
-  }, [applyReveal, total]);
+  }, [applyReveal, stopPacing, total]);
   onDoneRef.current = handleDone;
 
   const start = useCallback(() => {
@@ -276,12 +359,16 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   const stop = useCallback(() => {
     const recorder = recorderRef.current;
     if (!recorder) {
+      stopPacing(false);
       setPhase("idle");
       return;
     }
     setPhase("finishing");
+    // انتهى الاستماع بأمره: نكشف ما طابق فعلًا قبل حساب النتيجة، فلا تُحسب
+    // كلمة قالها ناقصةً لأن سقف الساعة لم يلحقها.
+    stopPacing(true);
     recorder.stop();
-  }, []);
+  }, [stopPacing]);
 
   const resume = useCallback(() => {
     begin(transcript);
@@ -290,25 +377,29 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   const reset = useCallback(() => {
     recorderRef.current?.dispose();
     recorderRef.current = null;
+    stopPacing(false);
     setLastResult(null);
     setLastResultKey(null);
     resetAyahState("");
     setPhase("idle");
-  }, [resetAyahState]);
+  }, [resetAyahState, stopPacing]);
 
   // حدث صوتي جديد من المتعرّف: نكشف الكلمات في مواضعها، والآية لا تنتقل وحدها.
   onPartialRef.current = (heard: string) => {
     setLive(heard);
-    const update = alignerRef.current.update(heard);
+    // المحاذاة تعطي حدّ المطابقة وحده: آخر كلمة طابقت، وما بعد أول كلمة لم
+    // تطابق يبقى خارج الحدّ مهما كتبه المتعرّف.
+    const update = alignerRef.current.update(heard, skippedRef.current);
+    wordsRef.current = update.words;
     boundaryRef.current = update.revealed;
     setWords(update.words);
     setPlaced(update.placed);
 
     const measured = recorderRef.current?.stats ?? { results: 0 };
 
-    // سقف النتيجة الواحدة: نتيجة واحدة تحمل عشرين كلمة لا تكشف أكثر من أربع
-    // في إطار واحد، حتى لو أعاد المتعرّف آية كاملة محفوظة.
-    applyReveal(Math.min(update.revealed, displayRef.current + MAX_NEW_WORDS_PER_RESULT));
+    // الكشف = ما طابق، وبسقف النتيجة الواحدة، وبمعدل الساعة: نتيجة تحمل
+    // خمسين كلمة في الثانية الأولى لا تُظهر أكثر من ثلاث كلمات.
+    applyPaced(MAX_NEW_WORDS_PER_RESULT);
 
     setStats({
       results: measured.results,
@@ -325,20 +416,30 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   // آية أخرى (أو لا آية مختارة): تُصفَّر الجلسة من جديد بكشف مخفي بالكامل،
   // ويتوقف أي استماع قائم كان على الآية السابقة.
   useEffect(() => {
+    stopPacing(false);
     resetAyahState("");
     recorderRef.current?.dispose();
     recorderRef.current = null;
     setPhase("idle");
-  }, [aligner, resetAyahState]);
+  }, [aligner, resetAyahState, stopPacing]);
 
-  useEffect(() => () => recorderRef.current?.dispose(), []);
+  useEffect(
+    () => () => {
+      if (tickRef.current !== null) clearInterval(tickRef.current);
+      tickRef.current = null;
+      recorderRef.current?.dispose();
+    },
+    [],
+  );
 
   const revealNext = useCallback(() => {
     // نكشف أول كلمة ما زالت مخفية: فجوة داخل المدى المكشوف أو كلمة بعده.
     const next = firstHiddenIndex(words, liveRevealed, total) + 1;
     setManualRevealed((current) => Math.min(total, Math.max(current, next)));
+    // الكلمة التي تخطّاها القارئ بيده لا توقف المؤشّر بعدها.
+    markSkipped(next);
     setPeeks((count) => count + 1);
-  }, [liveRevealed, total, words]);
+  }, [liveRevealed, markSkipped, total, words]);
 
   const revealAll = useCallback(() => {
     setManualRevealed(total);
@@ -356,8 +457,9 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
     setFullOn(false);
     const next = firstHiddenIndex(words, liveRevealed, total) + 1;
     setManualRevealed((current) => Math.min(total, Math.max(current, next)));
+    markSkipped(next);
     setPeeks((count) => count + 1);
-  }, [liveRevealed, peekOn, total, words]);
+  }, [liveRevealed, markSkipped, peekOn, total, words]);
 
   const toggleFull = useCallback(() => {
     if (fullOn) {
