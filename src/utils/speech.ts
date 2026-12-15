@@ -56,6 +56,117 @@ const MAX_AUTO_RESTARTS = 6;
 /** مهلة قصيرة قبل إعادة التشغيل، حتى يُغلق المحرّك جلسته السابقة فعلًا. */
 const RESTART_DELAY_MS = 300;
 
+/** تسوية المسافات، فالمقارنة تجري على الكلمات لا على الفراغات. */
+function squash(text: string): string {
+  return String(text || "").replace(/\s+/g, " ").trim();
+}
+
+function startsWithWords(text: string[], prefix: string[]): boolean {
+  if (prefix.length === 0 || prefix.length > text.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (text[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * أطول تداخل بين آخر كلمات ما عندنا وأول كلمات المقطع الجديد.
+ *
+ * المتعرّف يعيد آخر عبارة قالها بعد كل إعادة تشغيل لجلسة الاستماع (وأندرويد
+ * ينهي الجلسة كثيرًا). بلا هذا التداخل تُكتب العبارة مرتين، فيرى المحاذي كلمات
+ * زائدة ويضطرب المؤشّر.
+ */
+function overlapWords(a: string[], b: string[]): number {
+  const max = Math.min(a.length, b.length);
+  for (let k = max; k > 0; k--) {
+    let same = true;
+    for (let i = 0; i < k; i++) {
+      if (a[a.length - k + i] !== b[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return k;
+  }
+  return 0;
+}
+
+/** مسافة ليفنشتاين على الكلمات: كم كلمة يجب تغييرها لتصل من نص إلى نص. */
+function wordDistance(a: string[], b: string[]): number {
+  const n = a.length;
+  const m = b.length;
+  if (!n) return m;
+  if (!m) return n;
+
+  let prev = Array.from({ length: m + 1 }, (_, j) => j);
+  let cur = new Array<number>(m + 1);
+
+  for (let i = 1; i <= n; i++) {
+    cur[0] = i;
+    for (let j = 1; j <= m; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+    }
+    const swap = prev;
+    prev = cur;
+    cur = swap;
+  }
+
+  return prev[m];
+}
+
+/**
+ * يدمج نص نتيجة جديدة في النص المتراكم.
+ *
+ * متعرّف أندرويد لا يعطي دائمًا نصًّا تراكميًّا: قد يعيد النص كله من أوله في كل
+ * حدث، وقد يعطي في كل حدث مقطعًا جديدًا وحده. القاعدة هنا من شكل النص نفسه، لا
+ * من نوع الجهاز، فهي واحدة على اللاب وعلى الموبايل:
+ *
+ *  ١) الجديد يبدأ بما عندنا  → نص تراكمي: يحلّ محلّه (وفيه تصحيح في آخره).
+ *  ٢) ما عندنا يبدأ بالجديد  → نسخة أقصر من النص نفسه: نُبقي الأطول.
+ *  ٣) النصان متقاربان جدًّا (نصّان طويلان بفارق كلمتين فأقل) → النص نفسه بعد
+ *     تصحيح في وسطه: يحلّ محلّه، فلا نُكرّر العبارة.
+ *  ٤) وإلا → مقطع جديد يُضاف، مع حذف التداخل: إن كان أوله يعيد آخر ما عندنا
+ *     (وهو ما يفعله المتعرّف بعد كل إعادة تشغيل) لا نُكرّر تلك الكلمات.
+ *
+ * النص لا يُصفَّر بين إعادات التشغيل: كل جلسة استماع تكمل ما قبلها، والمصفوفة
+ * تبدأ فارغة عند كل جلسة لأن المتعرّف نفسه يبدأ من جديد.
+ *
+ * بلا هذا القرار كان كل حدث يُلحق بنهاية النص، فجهاز يعيد النص كله من أوله
+ * يتضاعف نصه، وجهاز يعطي مقاطع تُقرأ كأن التسميع عاد إلى البداية.
+ */
+export function mergeHeardText(prev: string, next: string): string {
+  const a = squash(prev);
+  const b = squash(next);
+
+  if (!b) return a;
+  if (!a) return b;
+  if (a === b) return a;
+
+  const aw = a.split(" ");
+  const bw = b.split(" ");
+
+  if (startsWithWords(bw, aw)) return b;
+  if (startsWithWords(aw, bw)) return a;
+
+  if (
+    aw.length >= 4 &&
+    bw.length >= 4 &&
+    Math.abs(aw.length - bw.length) <= 2 &&
+    wordDistance(aw, bw) <= 2
+  ) {
+    return b;
+  }
+
+  // مقطع جديد: يُضاف بعد حذف ما يعيده من آخر كلامنا.
+  const overlap = overlapWords(aw, bw);
+  if (overlap >= bw.length) return a;
+  return overlap > 0 ? `${a} ${bw.slice(overlap).join(" ")}` : `${a} ${b}`;
+}
+
 function getCtor(): SpeechRecognitionCtor | undefined {
   const w = window as unknown as {
     SpeechRecognition?: SpeechRecognitionCtor;
@@ -100,8 +211,8 @@ export class RecitationRecorder {
   private recognition: SpeechRecognitionLike | null = null;
   private handlers: RecorderHandlers | null = null;
   private Ctor: SpeechRecognitionCtor | null = null;
-  private finalText = "";
-  private lastHeard = "";
+  /** النص المتراكم كما دمجناه (نهائي + مؤقت)، وهو المصدر الوحيد للنتيجة. */
+  private heard = "";
   private finished = false;
   private cancelled = false;
   private stopping = false;
@@ -127,8 +238,7 @@ export class RecitationRecorder {
    */
   start(handlers: RecorderHandlers, seed = ""): void {
     this.handlers = handlers;
-    this.finalText = seed;
-    this.lastHeard = seed;
+    this.heard = seed;
     this.finished = false;
     this.cancelled = false;
     this.stopping = false;
@@ -190,23 +300,26 @@ export class RecitationRecorder {
     recognition.onstart = () => handlers.onStart?.();
 
     recognition.onresult = (event) => {
-      let interim = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-        const text = result[0]?.transcript ?? "";
-        if (result.isFinal) this.finalText += " " + text;
-        else interim += " " + text;
+      // نص هذا الحدث كاملًا: نقرأ المصفوفة من أولها لا من resultIndex، فبعض
+      // الأجهزة تعطي resultIndex = 0 في كل حدث، والقراءة من منتصفها تُسقط ما
+      // قبله أو تُكرّره.
+      const parts: string[] = [];
+      for (let i = 0; i < event.results.length; i++) {
+        parts.push(event.results[i][0]?.transcript ?? "");
       }
-      this.lastHeard = (this.finalText + " " + interim).trim();
+      const eventText = parts.join(" ");
+
+      // تراكمي أم مقطع جديد؟ يحدّده شكل النص لا نوع الجهاز.
+      this.heard = mergeHeardText(this.heard, eventText);
       this.results += 1;
 
       // نص جديد يصفّر عدّاد إعادة التشغيل: طالما الكلام يزيد فالجلسة تتقدّم.
-      if (this.lastHeard.length > this.heardMark) {
-        this.heardMark = this.lastHeard.length;
+      if (this.heard.length > this.heardMark) {
+        this.heardMark = this.heard.length;
         this.autoRestarts = 0;
       }
 
-      handlers.onPartial?.(this.lastHeard);
+      handlers.onPartial?.(this.heard);
     };
 
     recognition.onerror = (event) => {
@@ -272,7 +385,7 @@ export class RecitationRecorder {
     if (this.restartTimer !== null) return;
 
     if (this.autoRestarts >= MAX_AUTO_RESTARTS) {
-      this.finish(handlers, this.lastHeard.trim().length === 0);
+      this.finish(handlers, this.heard.trim().length === 0);
       return;
     }
 
@@ -287,7 +400,7 @@ export class RecitationRecorder {
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
       if (this.finished || this.stopping || this.cancelled) return;
-      this.heardMark = this.lastHeard.length;
+      this.heardMark = this.heard.length;
       this.begin(Ctor, handlers);
     }, RESTART_DELAY_MS);
   }
@@ -298,7 +411,7 @@ export class RecitationRecorder {
     this.clearRestart();
     this.recognition = null;
     // قد ينتهي المتعرّف قبل أن يرسل نتيجة نهائية، فلا نضيّع ما سمعه.
-    const text = this.finalText.trim() || this.lastHeard.trim();
+    const text = this.heard.trim();
     handlers.onDone(text, {
       silent: silent || !text,
       auto: !this.stopping,
@@ -311,8 +424,7 @@ export class RecitationRecorder {
    * يمسح النص المتراكم ويبدأ من seed (بداية الآية التالية إن سُمعت).
    */
   restartText(seed = ""): void {
-    this.finalText = seed;
-    this.lastHeard = seed;
+    this.heard = seed;
     this.stopping = false;
   }
 
@@ -331,7 +443,7 @@ export class RecitationRecorder {
     }
 
     // بين إعادتين (أو بعد انتهاء المحرّك): ما سُمع يُحفظ كنتيجة، لا يُرمى.
-    if (wasRestarting && (this.finalText.trim() || this.lastHeard.trim())) {
+    if (wasRestarting && this.heard.trim()) {
       this.stopping = true;
       if (this.handlers) this.finish(this.handlers, false);
       return;

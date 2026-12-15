@@ -172,11 +172,17 @@ export function useRecitationSession(text: string, ayahKey: string): RecitationS
   const onErrorRef = useRef<(code: string) => void>(() => {});
   const beginRef = useRef<(seed: string) => void>(() => {});
 
-  /** تعيين الكشف المعروض (لا يقبل نقصًا ولا زيادة على عدد كلمات الآية). */
+  /**
+   * تعيين الكشف المعروض (لا يقبل نقصًا ولا زيادة على عدد كلمات الآية).
+   *
+   * الكشف الحيّ لا يتراجع: المتعرّف قد يعيد كتابة النص فيقلّ ما يطابقه منه،
+   * وإخفاء كلمات ظهرت بالفعل يجعل التسميع يبدو كأنه عاد إلى البداية. التصفير
+   * الحقيقي يمرّ عبر resetAyahState لا من هنا.
+   */
   const applyReveal = useCallback(
     (next: number) => {
       const clamped = Math.max(0, Math.min(total, Math.floor(next)));
-      if (clamped === displayRef.current) return;
+      if (clamped <= displayRef.current) return;
       displayRef.current = clamped;
       setLiveRevealed(clamped);
     },
