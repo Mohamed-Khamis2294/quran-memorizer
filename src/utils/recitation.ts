@@ -750,4 +750,4 @@ export const MAX_NEW_WORDS_PER_RESULT = 4;
  * المطابقة والقريبة، وتجاوز كلمة واحدة غير مطابقة، وتطبيع أداة التعريف، وسقف
  * زمني، ونصّ متعرّف يُدمج تراكميًّا أو مقطعًا حسب شكله، وكشف لا يتراجع.
  */
-export const RECITATION_RELEASE = "v8";
+export const RECITATION_RELEASE = "v9";

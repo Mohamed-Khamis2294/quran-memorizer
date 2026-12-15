@@ -4,6 +4,10 @@
  * يعطي المستمع ثلاث إشارات: بدء الاستماع، النص المتراكم حتى الآن (نهائي + مؤقت)،
  * والانتهاء مع بيان سبب الانتهاء حتى تعرف الواجهة هل أوقفها المستخدم أم توقّف
  * المتعرّف من نفسه.
+ *
+ * جلسة استماع واحدة لكل ضغطة من القارئ: لا إعادة تشغيل تلقائية ولا مؤقّتات.
+ * إن أنهى المحرّك جلسته في منتصف الآية، انتهى التسميع بما سُمع وعُرض على القارئ
+ * «متابعة التسميع» ليُكمل بضغطة واحدة من حيث وقف، ويكمل النص المتراكم.
  */
 
 interface SpeechAlternative {
@@ -45,35 +49,6 @@ interface SpeechRecognitionLike {
 }
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-/**
- * أزمنة إعادة التشغيل.
- *
- * المتعرّف على أندرويد ينهي جلسته بعد صمت قصير، فإعادة التشغيل هي القاعدة لا
- * الاستثناء، وبعض المحرّكات ترفض بدء جلسة جديدة فورًا. لذلك: تأخير قصير يطول
- * مع كل محاولة، ومهلة تراقب جلسة بدأت ولم تعطِ نتيجة، وميزانية صمت تُنهي
- * التسميع إلى حالة «متابعة التسميع» بدل أن تتركه معلّقًا أو تعطي نتيجة ناقصة.
- */
-const DEFAULT_TIMING = {
-  /** تأخير إعادة التشغيل بالمللي ثانية، يتصاعد مع المحاولات المتتالية. */
-  restartDelaysMs: [120, 300, 600, 1000],
-  /** جلسة بدأت ولم تعطِ نتيجة خلال هذه المدة: نُجهضها ونعيد. */
-  watchdogMs: 3000,
-  /** لا كلمة جديدة خلال هذه المدة: نتوقف ونعرض «متابعة التسميع». */
-  silenceBudgetMs: 20000,
-};
-
-export type RecorderTiming = typeof DEFAULT_TIMING;
-
-/**
- * الأزمنة الفعّالة. الاختبارات تُقصّرها فتُصبح الدورة سريعة، والتطبيق يستخدم
- * القيم الافتراضية كما هي.
- */
-export const RECORDER_TIMING: RecorderTiming = {
-  restartDelaysMs: [...DEFAULT_TIMING.restartDelaysMs],
-  watchdogMs: DEFAULT_TIMING.watchdogMs,
-  silenceBudgetMs: DEFAULT_TIMING.silenceBudgetMs,
-};
 
 /** تسوية المسافات، فالمقارنة تجري على الكلمات لا على الفراغات. */
 function squash(text: string): string {
@@ -227,36 +202,17 @@ export interface RecorderStats {
 }
 
 export class RecitationRecorder {
-  /** جلسة الاستماع الحالية. تبقى بين الإعادات ونعيد استخدامها إن أمكن. */
   private recognition: SpeechRecognitionLike | null = null;
   private handlers: RecorderHandlers | null = null;
-  private Ctor: SpeechRecognitionCtor | null = null;
-  /** النص المتراكم كما دمجناه (نهائي + مؤقت)، وهو المصدر الوحيد للنتيجة. */
+  /** النص المتراكم كما دمجناه، وهو المصدر الوحيد للنتيجة. */
   private heard = "";
   private finished = false;
   private cancelled = false;
   private stopping = false;
-  /** جلسة استماع قائمة الآن (بدأت ولم تنته). */
-  private sessionLive = false;
-  /** كم محاولة إعادة تشغيل متتالية بلا كلمة جديدة (تحدّد التأخير). */
-  private attempt = 0;
-  /** وقت آخر كلمة جديدة، لميزانية الصمت. */
-  private lastWordAt = 0;
-  private restartTimer: ReturnType<typeof setTimeout> | null = null;
-  private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private results = 0;
-  private readonly timing: RecorderTiming;
-
-  constructor(timing: Partial<RecorderTiming> = {}) {
-    this.timing = {
-      restartDelaysMs: timing.restartDelaysMs ?? [...RECORDER_TIMING.restartDelaysMs],
-      watchdogMs: timing.watchdogMs ?? RECORDER_TIMING.watchdogMs,
-      silenceBudgetMs: timing.silenceBudgetMs ?? RECORDER_TIMING.silenceBudgetMs,
-    };
-  }
 
   get active(): boolean {
-    return this.sessionLive;
+    return this.recognition !== null;
   }
 
   /** أرقام لوحة التشخيص. */
@@ -266,7 +222,7 @@ export class RecitationRecorder {
 
   /**
    * seed: نص سُمع في جلسة سابقة، نُكمل عليه بعد أن يتوقّف المتعرّف من نفسه
-   * في منتصف الآية.
+   * في منتصف الآية. جلسة واحدة لكل ضغطة من القارئ: لا إعادة تشغيل تلقائية.
    */
   start(handlers: RecorderHandlers, seed = ""): void {
     this.handlers = handlers;
@@ -274,11 +230,7 @@ export class RecitationRecorder {
     this.finished = false;
     this.cancelled = false;
     this.stopping = false;
-    this.attempt = 0;
     this.results = 0;
-    this.lastWordAt = Date.now();
-    this.clearRestart();
-    this.clearWatchdog();
 
     const Ctor = getCtor();
     if (!Ctor) {
@@ -289,10 +241,6 @@ export class RecitationRecorder {
       handlers.onError("insecure-or-unsupported");
       return;
     }
-
-    this.Ctor = Ctor;
-    // محاولة جديدة من القارئ: لا نعيد استخدام كائن من محاولة سابقة.
-    this.dropRecognition();
 
     // نطلب إذن الميكروفون أولًا حتى تكون رسالة الخطأ واضحة ومحددة، ثم نُغلق
     // المسارات فورًا: المتعرّف يفتح الميكروفون بنفسه، ولا نُبقي عليه قارئًا ثانيًا.
@@ -306,7 +254,7 @@ export class RecitationRecorder {
             /* لا شيء */
           }
         });
-        if (!this.cancelled) this.begin(handlers);
+        if (!this.cancelled) this.begin(Ctor, handlers);
       })
       .catch((error: unknown) => {
         if (this.cancelled) return;
@@ -316,63 +264,23 @@ export class RecitationRecorder {
       });
   }
 
-  /**
-   * يبدأ جلسة استماع: يعيد استخدام المتعرّف نفسه إن وُجد، فمحرّك أندرويد يربط
-   * مسار الصوت بالكائن القائم، وقد لا يعطي كائنًا جديدًا صوتًا أبدًا.
-   */
-  private begin(handlers: RecorderHandlers): void {
-    let recognition = this.recognition;
-    if (!recognition) {
-      const Ctor = this.Ctor;
-      if (!Ctor) {
-        this.finished = true;
-        handlers.onError("unsupported");
-        return;
-      }
-      try {
-        recognition = new Ctor();
-      } catch {
-        this.finished = true;
-        handlers.onError("unsupported");
-        return;
-      }
-      this.recognition = recognition;
-      this.wire(recognition, handlers);
-    }
-
+  private begin(Ctor: SpeechRecognitionCtor, handlers: RecorderHandlers): void {
+    let recognition: SpeechRecognitionLike;
     try {
-      recognition.start();
+      recognition = new Ctor();
     } catch {
-      // المحرّك رفض هذا الكائن (غالبًا جلسته السابقة لم تُغلق بعد): نتخلّص منه
-      // ونبني واحدًا جديدًا في المحاولة القادمة. أول محاولة في التسميع عطل
-      // حقيقي، وما بعدها إعادة محاولة عادية.
-      this.dropRecognition();
-      if (this.attempt === 0) {
-        this.finished = true;
-        handlers.onError("start-failed");
-        return;
-      }
-      this.scheduleRestart(handlers);
+      this.finished = true;
+      handlers.onError("unsupported");
       return;
     }
 
-    this.sessionLive = false;
-    // حرس البدء: إن لم يصل onstart أصلًا فالجلسة ميتة، لا ننتظر بلا نهاية.
-    this.armWatchdog(handlers);
-  }
-
-  private wire(recognition: SpeechRecognitionLike, handlers: RecorderHandlers): void {
+    this.recognition = recognition;
     recognition.lang = "ar-SA";
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
 
-    recognition.onstart = () => {
-      this.sessionLive = true;
-      handlers.onStart?.();
-      // العدّ من بدء الاستماع فعلًا: جلسة بدأت ولم تعطِ نتيجة تُجهض.
-      this.armWatchdog(handlers);
-    };
+    recognition.onstart = () => handlers.onStart?.();
 
     recognition.onresult = (event) => {
       // نص هذا الحدث كاملًا: نقرأ المصفوفة من أولها لا من resultIndex، فبعض
@@ -384,134 +292,44 @@ export class RecitationRecorder {
       }
       const eventText = parts.join(" ");
 
-      const before = this.heard;
       // تراكمي أم مقطع جديد؟ يحدّده شكل النص لا نوع الجهاز.
       this.heard = mergeHeardText(this.heard, eventText);
       this.results += 1;
-
-      // كلمة جديدة تصفّر المحاولات وتُمدّد ميزانية الصمت.
-      if (this.heard !== before) {
-        this.lastWordAt = Date.now();
-        this.attempt = 0;
-      }
-      // الجلسة حيّة: نُعيد تسليح الحرس، فإن صمتت بعدها بلا نتيجة نُعيدها.
-      this.armWatchdog(handlers);
 
       handlers.onPartial?.(this.heard);
     };
 
     recognition.onerror = (event) => {
       const code = event?.error || "unknown";
-      this.sessionLive = false;
-      this.clearWatchdog();
-      // "no-speech" و"aborted" ليسا عطلًا: متعرّف أندرويد ينهي الجلسة بعد
-      // صمت قصير. نعيد التشغيل بدل إنهاء التسميع، إلا إذا طلب القارئ التوقف.
+      // "no-speech" و"aborted": المحرّك أنهى جلسته. نُنهي التسميع بما سُمع،
+      // ولا نُعيد التشغيل: الإعادات هي ما أسقط الكلمة الواحدة على أندرويد.
       if (code === "no-speech" || code === "aborted") {
-        if (this.stopping || this.cancelled || this.finished) {
-          this.finish(handlers, false);
-          return;
-        }
-        this.scheduleRestart(handlers);
+        this.finish(handlers, true);
         return;
       }
+      this.recognition = null;
       this.finished = true;
-      this.clearRestart();
       handlers.onError(code);
     };
 
     recognition.onend = () => {
-      this.sessionLive = false;
-      this.clearWatchdog();
       if (this.finished) return;
-
-      // انتهى بأمر القارئ («أوقف»): هذه نهاية التسميع ونُخرج النتيجة.
-      if (this.stopping || this.cancelled) {
-        this.finish(handlers, false);
-        return;
-      }
-
-      // انتهى من نفسه في منتصف الآية (صمت، أو انتهاء جلسة المتعرّف): لا ننهي
-      // التسميع، بل نعيد الاستماع ونكمل على النص الذي سُمع. وإلا توقّف التسميع
-      // بعد أول كلمة وحدها.
-      this.scheduleRestart(handlers);
+      this.finish(handlers, false);
     };
-  }
 
-  /**
-   * جلسة بدأت ولم تعطِ نتيجة خلال المهلة: نُجهضها ونعيد. هذا ما يحوّل جهازًا
-   * يبدأ جلسته بلا صوت (onstart بلا onresult) من انتظار لا ينتهي إلى إعادة
-   * محاولة بعد ثوانٍ.
-   */
-  private armWatchdog(handlers: RecorderHandlers): void {
-    this.clearWatchdog();
-    this.watchdogTimer = setTimeout(() => {
-      this.watchdogTimer = null;
-      if (this.finished || this.stopping || this.cancelled) return;
-      this.dropRecognition();
-      this.scheduleRestart(handlers);
-    }, this.timing.watchdogMs);
-  }
-
-  private clearWatchdog(): void {
-    if (this.watchdogTimer !== null) {
-      clearTimeout(this.watchdogTimer);
-      this.watchdogTimer = null;
-    }
-  }
-
-  private clearRestart(): void {
-    if (this.restartTimer !== null) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
-  }
-
-  /** يتخلّى عن كائن المتعرّف الحالي (جلسة ميتة أو كائن رفض البدء). */
-  private dropRecognition(): void {
-    const recognition = this.recognition;
-    this.recognition = null;
-    this.sessionLive = false;
-    if (!recognition) return;
     try {
-      recognition.abort();
+      recognition.start();
     } catch {
-      /* لا شيء */
+      this.recognition = null;
+      this.finished = true;
+      handlers.onError("start-failed");
     }
-  }
-
-  /**
-   * إعادة تشغيل مؤجلة بتأخير متصاعد.
-   *
-   * لا حدّ لعدد المحاولات: الحدّ هو ميزانية الصمت. إن مضت المدة بلا كلمة جديدة
-   * توقّف التسميع إلى حالة «متابعة التسميع» بالنص الذي سُمع، ولا تُعطى نتيجة
-   * ناقصة كأنها نتيجة تسميع.
-   */
-  private scheduleRestart(handlers: RecorderHandlers): void {
-    if (this.finished || this.stopping || this.cancelled) return;
-    if (this.restartTimer !== null) return;
-
-    if (Date.now() - this.lastWordAt >= this.timing.silenceBudgetMs) {
-      this.finish(handlers, this.heard.trim().length === 0);
-      return;
-    }
-
-    const delays = this.timing.restartDelaysMs;
-    const delay = delays[Math.min(this.attempt, delays.length - 1)];
-    this.attempt += 1;
-
-    this.restartTimer = setTimeout(() => {
-      this.restartTimer = null;
-      if (this.finished || this.stopping || this.cancelled) return;
-      this.begin(handlers);
-    }, delay);
   }
 
   private finish(handlers: RecorderHandlers, silent: boolean): void {
     if (this.finished) return;
     this.finished = true;
-    this.clearRestart();
-    this.clearWatchdog();
-    this.dropRecognition();
+    this.recognition = null;
     // قد ينتهي المتعرّف قبل أن يرسل نتيجة نهائية، فلا نضيّع ما سمعه.
     const text = this.heard.trim();
     handlers.onDone(text, {
@@ -528,34 +346,22 @@ export class RecitationRecorder {
   restartText(seed = ""): void {
     this.heard = seed;
     this.stopping = false;
-    this.lastWordAt = Date.now();
   }
 
   stop(): void {
-    this.clearRestart();
-    this.clearWatchdog();
-
-    // جلسة قائمة الآن: نوقفها، وonend يُنهي التسميع بالنتيجة.
-    if (this.sessionLive && this.recognition) {
+    const recognition = this.recognition;
+    if (recognition) {
       this.stopping = true;
       try {
-        this.recognition.stop();
+        recognition.stop();
       } catch {
         /* لا شيء */
       }
       return;
     }
 
-    // بين إعادتين (أو بعد انتهاء المحرّك): ما سُمع يُحفظ كنتيجة، لا يُرمى.
-    if (this.heard.trim()) {
-      this.stopping = true;
-      if (this.handlers) this.finish(this.handlers, false);
-      return;
-    }
-
     // ما زلنا ننتظر إذن الميكروفون: نلغي المحاولة بهدوء.
     this.cancelled = true;
-    this.dropRecognition();
     if (this.handlers && !this.finished) {
       this.finished = true;
       this.handlers.onDone("", { silent: true, auto: false, cancelled: true });
@@ -565,9 +371,14 @@ export class RecitationRecorder {
   dispose(): void {
     this.cancelled = true;
     this.finished = true;
-    this.clearRestart();
-    this.clearWatchdog();
-    this.dropRecognition();
+    if (this.recognition) {
+      try {
+        this.recognition.abort();
+      } catch {
+        /* لا شيء */
+      }
+      this.recognition = null;
+    }
   }
 }
 
