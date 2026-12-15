@@ -82,10 +82,12 @@ export class RecitationRecorder {
   private handlers: RecorderHandlers | null = null;
   private finalText = "";
   private interimText = "";
+  private seedText = "";
+  private resultOffset = 0;
+  private latestResultCount = 0;
   private finished = true;
   private stopping = false;
   private generation = 0;
-  private started = false;
 
   /** true أثناء انتظار بدء المتعرف أو أثناء التسجيل. */
   get active(): boolean {
@@ -101,11 +103,13 @@ export class RecitationRecorder {
 
     const generation = ++this.generation;
     this.handlers = handlers;
-    this.finalText = seed.trim();
+    this.seedText = seed.trim();
+    this.finalText = this.seedText;
     this.interimText = "";
+    this.resultOffset = 0;
+    this.latestResultCount = 0;
     this.finished = false;
     this.stopping = false;
-    this.started = false;
 
     const Ctor = getCtor();
     if (!Ctor) {
@@ -132,7 +136,6 @@ export class RecitationRecorder {
 
     recognition.onstart = () => {
       if (!this.isCurrent(generation, recognition)) return;
-      this.started = true;
       handlers.onStart?.();
     };
 
@@ -144,7 +147,9 @@ export class RecitationRecorder {
       let nextInterim = "";
       const finalParts: string[] = [];
 
-      for (let i = 0; i < event.results.length; i++) {
+      // نقرأ النتائج التي تخص النص الحالي فقط. النتائج الأقدم تظل موجودة
+      // في SpeechRecognitionResultList، لذلك لا نعيد إضافتها عند كل تحديث.
+      for (let i = this.resultOffset; i < event.results.length; i++) {
         const result = event.results[i];
         const transcript = result?.[0]?.transcript?.trim() ?? "";
         if (!transcript) continue;
@@ -153,13 +158,11 @@ export class RecitationRecorder {
         else nextInterim += (nextInterim ? " " : "") + transcript;
       }
 
-      if (finalParts.length) {
-        this.finalText = [this.finalText, ...finalParts]
-          .filter(Boolean)
-          .join(" ")
-          .trim();
-      }
-
+      this.latestResultCount = event.results.length;
+      this.finalText = [this.seedText, ...finalParts]
+        .filter(Boolean)
+        .join(" ")
+        .trim();
       this.interimText = nextInterim.trim();
       handlers.onPartial?.(this.currentText());
     };
@@ -238,8 +241,11 @@ export class RecitationRecorder {
    * يبدأ نص آية جديدة مع استمرار نفس جلسة التعرف.
    */
   restartText(seed = ""): void {
-    this.finalText = seed.trim();
+    this.seedText = seed.trim();
+    this.finalText = this.seedText;
     this.interimText = "";
+    // تجاهل نتائج الآية السابقة التي ما زالت محفوظة في المتعرف نفسه.
+    this.resultOffset = this.latestResultCount;
     this.stopping = false;
   }
 
